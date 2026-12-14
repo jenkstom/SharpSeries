@@ -1,6 +1,6 @@
 # SharpSeries
 
-[![Build & Test](https://github.com/jenkstom/SharpSeries/actions/workflows/ci.yml/badge.svg)](https://github.com/jenkstom/SharpSeries/actions/workflows/ci.yml)
+[![Build](https://github.com/jenkstom/SharpSeries/actions/workflows/nuget.yml/badge.svg?branch=master)](https://github.com/jenkstom/SharpSeries/actions/workflows/nuget.yml)
 [![NuGet](https://img.shields.io/nuget/v/SharpSeries?label=NuGet)](https://www.nuget.org/packages/SharpSeries)
 [![License: IPL-1.0](https://img.shields.io/badge/License-IPL--1.0-blue.svg)](LICENSE)
 

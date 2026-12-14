@@ -4,18 +4,18 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <PackageId>SharpSeries</PackageId>
-    <Version>0.1.4</Version>
+    <!-- Releases take their version from the v* git tag. This is only the base
+         for untagged CI builds (0.1.6-ci.N), so keep it at the next release. -->
+    <Version>0.1.6</Version>
     <Authors>SharpSeries Contributors</Authors>
     <Description>Pure C# ADO.NET data provider for IBM i Db2 (AS/400, System i). Speaks the IBM i database host server protocol directly in managed C#, with no proprietary IBM client dependencies. Also reads and writes data queues.</Description>
     <PackageLicenseExpression>IPL-1.0</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-  <PackageProjectUrl>https://github.com/jenkstom/SharpSeries</PackageProjectUrl>
-  <RepositoryUrl>https://github.com/jenkstom/SharpSeries.git</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/jenkstom/SharpSeries</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/jenkstom/SharpSeries.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>IBM;iSeries;AS400;Db2;IBMi;ADO.NET;database;provider</PackageTags>
-    <PackageReleaseNotes>Initial release</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>
