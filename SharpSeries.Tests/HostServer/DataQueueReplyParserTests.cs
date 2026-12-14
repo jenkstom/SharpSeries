@@ -117,7 +117,38 @@ public class DataQueueReplyParserTests
     public void ParseReadReplyRejectsTruncatedPacket()
     {
         byte[] truncated = new byte[30];
-        Assert.Throws<InvalidOperationException>(() => DataQueueExecutor.ParseReadReply(truncated));
+        Assert.Throws<InvalidDataException>(() => DataQueueExecutor.ParseReadReply(truncated));
+    }
+
+    [Fact]
+    public void ParseReadReplyRejectsAnEntryOverrunningThePacket()
+    {
+        byte[] emptySender = new byte[36];
+        Array.Fill(emptySender, (byte)0x40);
+        byte[] entry = Llcp(0x5001, new byte[100]);
+        byte[] reply = Reply(DataQueueExecutor.ReadReplyId, new byte[2], emptySender, entry);
+        byte[] cut = reply.AsSpan(0, reply.Length - 40).ToArray(); // LL still claims 106 bytes
+
+        Assert.Throws<InvalidDataException>(() => DataQueueExecutor.ParseReadReply(cut));
+    }
+
+    [Fact]
+    public void ParseReadReplyReadsAKeyThatEndsThePacket()
+    {
+        byte[] emptySender = new byte[36];
+        Array.Fill(emptySender, (byte)0x40);
+        byte[] reply = Reply(DataQueueExecutor.ReadReplyId, new byte[2], emptySender,
+            Llcp(0x5001, new byte[] { 1, 2 }), Llcp(0x5002, new byte[] { 9 }));
+
+        var raw = DataQueueExecutor.ParseReadReply(reply);
+        Assert.Equal(new byte[] { 1, 2 }, raw.Data);
+        Assert.Equal(new byte[] { 9 }, raw.Key);
+    }
+
+    [Fact]
+    public void ParseCommonReplyRejectsTruncatedPacket()
+    {
+        Assert.Throws<InvalidDataException>(() => DataQueueExecutor.ParseCommonReply(new byte[21]));
     }
 
     [Fact]

@@ -30,10 +30,15 @@ public class KeyedDataQueue : DataQueue
         => WriteAsync(EncodeKey(key), CcsidConverter.GetBytes(Connection.Ccsid, data), cancellationToken);
 
     /// <summary>
-    /// Writes an entry under a raw byte key.
+    /// Writes an entry (at most 64512 bytes) under a raw byte key (1 to 256 bytes).
     /// </summary>
+    /// <exception cref="ArgumentException">The key or entry is outside the server's limits.</exception>
     public Task WriteAsync(byte[] key, byte[] data, CancellationToken cancellationToken = default)
-        => Connection.Session.WriteAsync(_nameBytes, _libraryBytes, key, data, cancellationToken);
+    {
+        ValidateKeyLength(key);
+        DataQueueExecutor.ValidateEntry(data);
+        return Connection.Session.WriteAsync(_nameBytes, _libraryBytes, key, data, cancellationToken);
+    }
 
     /// <summary>
     /// Reads the first entry matching the text key search, removing it from the queue.
@@ -51,7 +56,7 @@ public class KeyedDataQueue : DataQueue
     /// Reads the first entry matching the raw byte key search, removing it from the queue.
     /// </summary>
     public async Task<KeyedDataQueueEntry?> ReadAsync(byte[] key, KeySearchType searchType = KeySearchType.Equal, int waitSeconds = 0, CancellationToken cancellationToken = default)
-        => (KeyedDataQueueEntry?)await ReadInternal(key, searchType, waitSeconds, peek: false, cancellationToken);
+        => (KeyedDataQueueEntry?)await ReadInternal(key, searchType, waitSeconds, peek: false, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Reads the first entry matching the text key search without removing it.
@@ -63,12 +68,13 @@ public class KeyedDataQueue : DataQueue
     /// Reads the first entry matching the raw byte key search without removing it.
     /// </summary>
     public async Task<KeyedDataQueueEntry?> PeekAsync(byte[] key, KeySearchType searchType = KeySearchType.Equal, int waitSeconds = 0, CancellationToken cancellationToken = default)
-        => (KeyedDataQueueEntry?)await ReadInternal(key, searchType, waitSeconds, peek: true, cancellationToken);
+        => (KeyedDataQueueEntry?)await ReadInternal(key, searchType, waitSeconds, peek: true, cancellationToken).ConfigureAwait(false);
 
     private async Task<DataQueueEntry?> ReadInternal(byte[] key, KeySearchType searchType, int waitSeconds, bool peek, CancellationToken cancellationToken)
     {
+        ValidateKeyLength(key);
         ValidateWait(waitSeconds);
-        var raw = await Connection.Session.ReadAsync(_nameBytes, _libraryBytes, EncodeSearch(searchType), waitSeconds, peek, key, cancellationToken);
+        var raw = await Connection.Session.ReadAsync(_nameBytes, _libraryBytes, EncodeSearch(searchType), waitSeconds, peek, key, cancellationToken).ConfigureAwait(false);
         return raw == null ? null : DataQueueEntry.FromRaw(raw);
     }
 
@@ -88,11 +94,7 @@ public class KeyedDataQueue : DataQueue
     /// <summary>
     /// Validates a raw key against the server's 1-256 byte limit.
     /// </summary>
-    protected static void ValidateKeyLength(byte[] key)
-    {
-        if (key.Length < 1 || key.Length > 256)
-            throw new ArgumentException($"Keys must be between 1 and 256 bytes (got {key.Length}).");
-    }
+    protected static void ValidateKeyLength(byte[] key) => DataQueueExecutor.ValidateKey(key);
 
     /// <summary>
     /// Encodes a search operator as the 2-byte EBCDIC operand the protocol expects

@@ -41,8 +41,6 @@ public class HostServerConnectionManager : HostServerSessionBase
 
     // Counters to ensure unique IDs for statements and cursors per connection session
     private int _statementCounter;
-    private string? _lastCursorName;
-    private int _lastRpbId;
 
     // RPBs that exist on the server, with the name of the cursor still open on each
     // (null once it is closed). Lets Close release whatever readers left behind.
@@ -58,12 +56,6 @@ public class HostServerConnectionManager : HostServerSessionBase
     protected override ushort ServerId => DatabaseServerId;
     protected override string ServiceName => "as-database";
     protected override int FallbackPort => 8471;
-
-    /// <summary>
-    /// Gets the name of the most recently opened server-side cursor.
-    /// Prefer <see cref="QueryResult.CursorName"/>, which belongs to a specific result.
-    /// </summary>
-    public string? LastCursorName => _lastCursorName;
 
     /// <summary>
     /// True while an explicit transaction is active on this session. Statements then run
@@ -82,37 +74,122 @@ public class HostServerConnectionManager : HostServerSessionBase
         => ConnectAndAuthenticateAsync(host, user, password, cancellationToken);
 
     /// <summary>
-    /// Signs on, then fixes the job's date and time formats to ISO. Otherwise DATE and
-    /// TIME values arrive in the job's own format, which may be a two-digit-year *MDY
-    /// that cannot be read back without guessing the century.
+    /// Signs on, then sets the connection attributes (see <see cref="WriteConnectAttributes"/>):
+    /// ISO date and time formats, super extended data formats and the client's supported
+    /// types. It also learns the server job's name, which cancelling a statement needs.
     /// </summary>
     public override async Task ConnectAndAuthenticateAsync(string host, string user, string password, CancellationToken cancellationToken = default)
     {
-        await base.ConnectAndAuthenticateAsync(host, user, password, cancellationToken);
+        await base.ConnectAndAuthenticateAsync(host, user, password, cancellationToken).ConfigureAwait(false);
 
-        byte[] packet = new byte[SetDateTimeFormatPacketLength];
-        WriteSetDateTimeFormat(packet);
-        await SendPacketAsync(packet, cancellationToken);
-        var reply = await ReceiveReplyAsync(0x2800, cancellationToken);
+        byte[] packet = new byte[ConnectAttributesPacketLength];
+        WriteConnectAttributes(packet);
+        await SendPacketAsync(packet, cancellationToken).ConfigureAwait(false);
+        var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false);
         var (errorClass, rc) = ReadReturnCode(reply);
         if (errorClass != 0 && rc < 0)
-            throw new InvalidOperationException($"Setting the ISO date and time formats failed. Return code class: {errorClass}, return code: {rc}");
+            throw new InvalidOperationException($"Setting the connection attributes failed. Return code class: {errorClass}, return code: {rc}");
+
+        ServerJobIdentifier = ParseServerJobIdentifier(reply);
+    }
+
+    /// <summary>
+    /// The server job running this session's SQL, as the 26-character qualified job name
+    /// (name, user, number, each blank padded). Null if the server did not report it.
+    /// Used to cancel a running statement from a second connection.
+    /// </summary>
+    public string? ServerJobIdentifier { get; private set; }
+
+    /// <summary>
+    /// Reads the server job identifier from the server attributes (0x3804) of a reply,
+    /// at offset 88 of the attributes (JTOpen DBReplyServerAttributes).
+    /// Verified live: "QZDASOINITQUSER     nnnnnn".
+    /// </summary>
+    public static string? ParseServerJobIdentifier(byte[] reply)
+    {
+        for (int offset = 40; offset + 6 <= reply.Length;)
+        {
+            int ll = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(offset, 4));
+            if (ll < 6 || ll > reply.Length - offset) return null;
+            // The attributes start after LL (4), CP (2) and a CCSID (2).
+            if (BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(offset + 4, 2)) == 0x3804 && ll >= 8 + 88 + 26)
+                return CcsidConverter.GetString(37, reply.AsSpan(offset + 8 + 88, 26));
+            offset += ll;
+        }
+        return null;
+    }
+
+    /// <summary>Function ID of the Cancel request (JTOpen DBSQLRequestDS.FUNCTIONID_CANCEL).</summary>
+    public const ushort CancelRequestId = 0x1818;
+
+    /// <summary>
+    /// Formats a Cancel (0x1818) request for the statement running in another server job,
+    /// identified by its 26-character job identifier (0x3826), as JTOpen sends it.
+    /// </summary>
+    public static void WriteCancel(Memory<byte> buffer, string jobIdentifier, out int length)
+    {
+        byte[] job = CcsidConverter.GetBytes(37, jobIdentifier.PadRight(26).Substring(0, 26));
+        length = 40 + 10 + job.Length;
+        WriteHostServerEnvelope(buffer, DatabaseServerId, (uint)length, templateLength: 20, CancelRequestId, correlation: 1);
+        var span = buffer.Span;
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(20, 4), 0x80000000); // ORS: RETURN_DATA
+        span.Slice(24, 14).Clear();
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(38, 2), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(40, 4), (uint)(10 + job.Length));
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(44, 2), 0x3826);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(46, 2), 37);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(48, 2), (ushort)job.Length);
+        job.CopyTo(span.Slice(50));
+    }
+
+    /// <summary>
+    /// Asks the server to cancel whatever statement is running in job
+    /// <paramref name="jobIdentifier"/>. Sent on a separate session: the session running
+    /// the statement is busy waiting for its reply, which then reports the cancel.
+    /// </summary>
+    public async Task CancelJobStatementAsync(string jobIdentifier, CancellationToken cancellationToken = default)
+    {
+        byte[] packet = new byte[40 + 10 + 26];
+        WriteCancel(packet, jobIdentifier, out int length);
+        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+        var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false);
+        var (errorClass, rc) = ReadReturnCode(reply);
+        if (errorClass != 0 && rc < 0)
+            throw new InvalidOperationException($"Cancel failed. Return code class: {errorClass}, return code: {rc}");
     }
 
     /// <summary>Total length of the Set SQL Attributes request sent at connect.</summary>
-    public const int SetDateTimeFormatPacketLength = 40 + 8 + 8;
+    public const int ConnectAttributesPacketLength = 40 + 8 + 8 + 7 + 10;
+
+    /// <summary>Use super extended data formats (0x3821 = 0xF2), as JTOpen does from V5R4.</summary>
+    public const byte SuperExtendedFormats = 0xF2;
 
     /// <summary>
-    /// Formats a Set SQL Attributes (0x1F80) request choosing the ISO date format
-    /// (0x3807) and ISO time format (0x3809), as JTOpen sends them at connect.
+    /// Client support information (0x3825), JTOpen's value for servers after V7R4: the
+    /// client handles 128-byte column names and the BOOLEAN type.
     /// </summary>
-    public static void WriteSetDateTimeFormat(Memory<byte> buffer)
+    public const uint ClientSupportInformation = 0xF6000000;
+
+    /// <summary>
+    /// Formats the Set SQL Attributes (0x1F80) request sent at connect, asking for the
+    /// server attributes (which name the server job, needed to cancel) and setting:
+    /// <list type="bullet">
+    /// <item>ISO date (0x3807) and time (0x3809) formats. Otherwise DATE and TIME values
+    /// arrive in the job's format, which may be a two-digit-year *MDY.</item>
+    /// <item>Super extended data formats (0x3821). With the original formats the server
+    /// describes DECFLOAT columns with a slot larger than the one it fills, so rows after
+    /// a DECFLOAT column are misread (verified on V7R5).</item>
+    /// <item>Client support information (0x3825). Without it the server refuses queries
+    /// returning BOOLEAN (SQL0101) or sends BOOLEAN as CHAR.</item>
+    /// </list>
+    /// </summary>
+    public static void WriteConnectAttributes(Memory<byte> buffer)
     {
-        WriteHostServerEnvelope(buffer, DatabaseServerId, SetDateTimeFormatPacketLength, templateLength: 20, SetAttributesRequestId, correlation: 1);
+        WriteHostServerEnvelope(buffer, DatabaseServerId, ConnectAttributesPacketLength, templateLength: 20, SetAttributesRequestId, correlation: 1);
         var span = buffer.Span;
-        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(20, 4), 0x80000000); // ORS: RETURN_DATA
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(20, 4), 0x81000000); // ORS: RETURN_DATA | SERVER_ATTRIBUTES
         span.Slice(24, 16).Clear();                                            // handles 0: connection level
-        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(38, 2), 2);           // parameter count
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(38, 2), 4);           // parameter count
 
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice(40, 4), 8);
         BinaryPrimitives.WriteUInt16BigEndian(span.Slice(44, 2), 0x3807);
@@ -121,6 +198,14 @@ public class HostServerConnectionManager : HostServerSessionBase
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice(48, 4), 8);
         BinaryPrimitives.WriteUInt16BigEndian(span.Slice(52, 2), 0x3809);
         BinaryPrimitives.WriteInt16BigEndian(span.Slice(54, 2), TimeFormatIso);
+
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(56, 4), 7);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(60, 2), 0x3821);
+        span[62] = SuperExtendedFormats;
+
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(63, 4), 10);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(67, 2), 0x3825);
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(69, 4), ClientSupportInformation);
     }
 
     /// <summary>
@@ -145,8 +230,8 @@ public class HostServerConnectionManager : HostServerSessionBase
     {
         byte[] p0 = new byte[8192];
         QueryExecutor.WriteCreateRpb(p0, rpbId, stmtName, cursorName, out int len0);
-        await SendPacketAsync(p0.AsMemory(0, len0), cancellationToken);
-        var reply = await ReceiveReplyAsync(0x2800, cancellationToken);
+        await SendPacketAsync(p0.AsMemory(0, len0), cancellationToken).ConfigureAwait(false);
+        var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false);
         var (errorClass, rc) = ReadReturnCode(reply);
         if (errorClass != 0 && rc < 0)
             throw new InvalidOperationException($"Creating the statement on the server failed. Return code class: {errorClass}, return code: {rc}");
@@ -162,8 +247,8 @@ public class HostServerConnectionManager : HostServerSessionBase
         foreach (var (rpbId, cursorName) in _liveRpbs.ToList())
         {
             if (cursorName != null)
-                await CloseCursorAsync(cursorName, rpbId, cancellationToken);
-            await DeleteRpbAsync(rpbId, cancellationToken);
+                await CloseCursorAsync(cursorName, rpbId, cancellationToken).ConfigureAwait(false);
+            await DeleteRpbAsync(rpbId, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -178,9 +263,9 @@ public class HostServerConnectionManager : HostServerSessionBase
         byte[] p = new byte[40];
         WriteHostServerEnvelope(p, 40, 0x1807); // 0x1807 Action: Commit
         BinaryPrimitives.WriteUInt32BigEndian(p.AsSpan(20, 4), 0x80000000);
-        await SendPacketAsync(p, cancellationToken);
+        await SendPacketAsync(p, cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyAsync(0x2800, cancellationToken);
+        var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false);
         var (errorClass, rc) = ReadReturnCode(reply);
         if (errorClass != 0 && rc < 0)
             throw new InvalidOperationException($"COMMIT failed. Return code class: {errorClass}, return code: {rc}");
@@ -194,9 +279,9 @@ public class HostServerConnectionManager : HostServerSessionBase
         byte[] p = new byte[40];
         WriteHostServerEnvelope(p, 40, 0x1808); // 0x1808 Action: Rollback
         BinaryPrimitives.WriteUInt32BigEndian(p.AsSpan(20, 4), 0x80000000);
-        await SendPacketAsync(p, cancellationToken);
+        await SendPacketAsync(p, cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyAsync(0x2800, cancellationToken);
+        var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false);
         var (errorClass, rc) = ReadReturnCode(reply);
         if (errorClass != 0 && rc < 0)
             throw new InvalidOperationException($"ROLLBACK failed. Return code class: {errorClass}, return code: {rc}");
@@ -235,8 +320,8 @@ public class HostServerConnectionManager : HostServerSessionBase
             throw new InvalidOperationException("A transaction is already active on this connection.");
 
         string level = MapIsolationLevel(isolationLevel);
-        await CommitAsync(cancellationToken);
-        await ExecuteStatementAsync($"SET TRANSACTION ISOLATION LEVEL {level}", autoCommit: false, cancellationToken);
+        await CommitAsync(cancellationToken).ConfigureAwait(false);
+        await ExecuteStatementAsync($"SET TRANSACTION ISOLATION LEVEL {level}", autoCommit: false, cancellationToken).ConfigureAwait(false);
         InTransaction = true;
         Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Transaction started at isolation level {level}.");
     }
@@ -250,7 +335,7 @@ public class HostServerConnectionManager : HostServerSessionBase
         if (!InTransaction)
             throw new InvalidOperationException("No transaction is active on this connection.");
 
-        await CommitAsync(cancellationToken);
+        await CommitAsync(cancellationToken).ConfigureAwait(false);
         InTransaction = false;
     }
 
@@ -265,7 +350,7 @@ public class HostServerConnectionManager : HostServerSessionBase
 
         try
         {
-            await RollbackAsync(cancellationToken);
+            await RollbackAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -292,35 +377,35 @@ public class HostServerConnectionManager : HostServerSessionBase
         int rpbId = id;
 
         // Step 1: Create Request Parameter Block (RPB) (0x1D00)
-        await CreateRpbAsync(rpbId, stmtName, cursorName, cancellationToken);
+        await CreateRpbAsync(rpbId, stmtName, cursorName, cancellationToken).ConfigureAwait(false);
 
         // Step 2: Prepare and Execute (0x180D)
         // Compiles and immediately executes the provided SQL.
         byte[] p1 = new byte[QueryExecutor.StatementBufferSize(sql)];
         QueryExecutor.WritePrepareAndExecute(p1, rpbId, sql, stmtName, out int len1);
-        await SendPacketAsync(p1.AsMemory(0, len1), cancellationToken);
+        await SendPacketAsync(p1.AsMemory(0, len1), cancellationToken).ConfigureAwait(false);
 
         // Listen for the combined result envelope
-        var reply = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken)
+        var reply = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Host Server dropped the connection during SQL execute.");
 
         var (rcClass, rc) = ReadReturnCode(reply);
         Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Execute reply: class={rcClass}, rc={rc}");
 
         // The statement is finished with: free its RPB (and prepared statement) on the server.
-        await DeleteRpbAsync(rpbId, cancellationToken);
+        await DeleteRpbAsync(rpbId, cancellationToken).ConfigureAwait(false);
 
         if (rcClass != 0 && rc < 0)
         {
             // In auto-commit mode, release whatever the failed statement locked.
             // Inside a transaction the caller decides whether to roll back.
             if (autoCommit)
-                await RollbackAsync(cancellationToken);
+                await RollbackAsync(cancellationToken).ConfigureAwait(false);
             throw new InvalidOperationException($"SQL Execute failed. Return code class: {rcClass}, return code: {rc}");
         }
 
         if (autoCommit)
-            await CommitAsync(cancellationToken);
+            await CommitAsync(cancellationToken).ConfigureAwait(false);
 
         // Delegate to executor tools to tease apart the network payload and discover row-count offsets
         return QueryExecutor.ParseUpdateCount(reply);
@@ -342,23 +427,21 @@ public class HostServerConnectionManager : HostServerSessionBase
         int rpbId = id;
 
         // Step 1: Create Request Parameter Block (RPB) (0x1D00)
-        await CreateRpbAsync(rpbId, stmtName, cursorName, cancellationToken);
+        await CreateRpbAsync(rpbId, stmtName, cursorName, cancellationToken).ConfigureAwait(false);
 
         try
         {
-            await PrepareAndOpenAsync(sql, result, rpbId, stmtName, cursorName, cancellationToken);
+            await PrepareAndOpenAsync(sql, result, rpbId, stmtName, cursorName, cancellationToken).ConfigureAwait(false);
             if (!result.CursorClosedByServer)
                 _liveRpbs[rpbId] = cursorName;
         }
         catch (InvalidOperationException) when (!IsBroken)
         {
             // The server rejected the query: release the RPB before reporting it.
-            await DeleteRpbAsync(rpbId, cancellationToken);
+            await DeleteRpbAsync(rpbId, cancellationToken).ConfigureAwait(false);
             throw;
         }
 
-        _lastCursorName = cursorName;
-        _lastRpbId = rpbId;
 
         return result;
     }
@@ -368,8 +451,8 @@ public class HostServerConnectionManager : HostServerSessionBase
         // Step 2: Prepare & Describe (0x1803)
         byte[] p1 = new byte[QueryExecutor.StatementBufferSize(sql)];
         QueryExecutor.WritePrepareRequest(p1, rpbId, sql, stmtName, out int len1);
-        await SendPacketAsync(p1.AsMemory(0, len1), cancellationToken);
-        var reply1 = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken)
+        await SendPacketAsync(p1.AsMemory(0, len1), cancellationToken).ConfigureAwait(false);
+        var reply1 = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Host Server dropped the connection during SQL prepare.");
 
         var (prepClass, prepRc) = ReadReturnCode(reply1);
@@ -383,8 +466,8 @@ public class HostServerConnectionManager : HostServerSessionBase
         // Step 3: Open Describe Fetch (0x180E)
         byte[] p2 = new byte[1024];
         QueryExecutor.WriteOpenDescribeFetch(p2, rpbId, cursorName, out int len2);
-        await SendPacketAsync(p2.AsMemory(0, len2), cancellationToken);
-        var reply2 = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken)
+        await SendPacketAsync(p2.AsMemory(0, len2), cancellationToken).ConfigureAwait(false);
+        var reply2 = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Host Server dropped the connection during cursor open.");
 
         var (openClass, openRc) = ReadReturnCode(reply2);
@@ -417,9 +500,9 @@ public class HostServerConnectionManager : HostServerSessionBase
 
         byte[] packet = new byte[FetchPacketLength];
         WriteFetch(packet, result.RpbId, BlockingFactorFor(result.RowSize), out int length);
-        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken);
+        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken)
+        var reply = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Host Server dropped the connection during fetch.");
 
         var (errorClass, rc) = ReadReturnCode(reply);
@@ -555,21 +638,15 @@ public class HostServerConnectionManager : HostServerSessionBase
     {
         byte[] packet = new byte[40];
         WriteDeleteRpb(packet, rpbId);
-        await SendPacketAsync(packet, cancellationToken);
+        await SendPacketAsync(packet, cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyAsync(0x2800, cancellationToken);
+        var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false);
         _liveRpbs.Remove(rpbId);
         var (errorClass, rc) = ReadReturnCode(reply);
         if (errorClass != 0 && rc < 0)
             Db2Logger.Warn($"[{nameof(HostServerConnectionManager)}] Delete RPB {rpbId} failed: class={errorClass}, rc={rc}");
     }
 
-    /// <summary>
-    /// Closes a cursor opened by the most recent query. Prefer the overload that takes the
-    /// RPB ID, which closes the right cursor when several are open.
-    /// </summary>
-    public Task CloseCursorAsync(string cursorName, CancellationToken cancellationToken = default)
-        => CloseCursorAsync(cursorName, _lastRpbId, cancellationToken);
 
     /// <summary>
     /// Formats a manual cursor-close packet.
@@ -604,8 +681,8 @@ public class HostServerConnectionManager : HostServerSessionBase
         BinaryPrimitives.WriteUInt16BigEndian(p.AsSpan(offset + 8, 2), (ushort)cursorNameBytes.Length);
         cursorNameBytes.CopyTo(p.AsSpan(offset + 10, cursorNameBytes.Length));
 
-        await SendPacketAsync(p.AsMemory(0, length), cancellationToken);
-        var reply = await ReceiveReplyAsync(0x2800, cancellationToken); // Block for closing acknowledgement
+        await SendPacketAsync(p.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+        var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false); // Block for closing acknowledgement
         if (_liveRpbs.ContainsKey(rpbId))
             _liveRpbs[rpbId] = null;
 

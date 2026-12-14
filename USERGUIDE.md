@@ -42,7 +42,7 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | **Password** | Your IBM i password | (required) |
 | **Naming** | Naming convention: `SQL` (schema.table) or `System` (library/file) | `SQL` |
 | **CCSID** | Character set for data queue entries and keys. SQL ignores it: each result column carries its own CCSID. | `37` (US English) |
-| **Read Only** | Set to `true` to open the connection in read-only mode. Prevents `ExecuteNonQuery` calls (INSERT, UPDATE, DELETE, DDL). | `false` |
+| **Read Only** | Set to `true` to open the connection in read-only mode. `ExecuteNonQuery` is refused, and `ExecuteReader` / `ExecuteScalar` accept only a single SELECT, VALUES or WITH query with no data-change table reference (`FINAL TABLE (INSERT ...)`). CALL is refused. The driver cannot see side effects inside functions a query calls; use object authority on the server for those. | `false` |
 | **Pooling** | Reuse signed-on sessions. With `false`, every `Open` signs on and every `Close` signs off. | `true` |
 | **Max Pool Size** | Most sessions open at once for this connection string, in use or idle. `Open` waits for one to come free. | `100` |
 | **Connection Timeout** | Seconds `Open` may take, covering both the wait for a pooled session and signing on. `0` waits indefinitely. Throws `TimeoutException`. | `30` |
@@ -118,6 +118,23 @@ object result = command.ExecuteScalar();
 Console.WriteLine($"Total customers: {result}");
 ```
 
+### Timeouts and Cancelling
+
+`CommandTimeout` (seconds, default 30, `0` for none) limits how long `ExecuteNonQuery`,
+`ExecuteScalar` and `ExecuteReader` (up to the first block of rows) may run. When it
+expires the driver asks the server to cancel the statement, as JTOpen does, over a short
+second connection that names the server job running it. The statement ends with
+SQL0952, the command throws `TimeoutException`, and the connection stays usable.
+
+`Cancel()` (from another thread) and cancelling the token of an `...Async` call do the
+same; the command then throws the server's error, or `OperationCanceledException` for a
+token. Work the server cannot interrupt, such as a CL command run through
+`QSYS2.QCMDEXC`, is waited for 10 more seconds. After that the driver gives up on the
+session, closes the connection's session rather than pooling it, and throws.
+
+Statements are prepared by the server each time they run. `Prepare()` only checks that the
+connection is open and the parameters match the markers.
+
 ---
 
 ## Reading Data
@@ -154,10 +171,26 @@ throws instead of coming back wrong: an `OverflowException` for numbers that do 
 | DECIMAL, NUMERIC, DECFLOAT | `decimal` | Exact. Values beyond 28-29 significant digits throw `OverflowException`; CAST them to VARCHAR in the query. |
 | DATE, TIMESTAMP | `DateTime` | TIMESTAMP fractions beyond 7 digits are truncated to .NET's 100 ns resolution. |
 | TIME | `TimeSpan` | |
-| BOOLEAN, BLOB, CLOB, DBCLOB, XML | (not supported) | The server rejects these columns for this driver (SQL0101). CAST them, e.g. `CAST(FLAG AS SMALLINT)` or `CAST(NOTES AS VARCHAR(32000))`. |
+| BOOLEAN | `bool` | |
+| BLOB, CLOB, DBCLOB, XML | (not supported) | Throws `NotSupportedException`. CAST them, e.g. `CAST(NOTES AS VARCHAR(32000))`. |
 
-The connection asks the server for ISO dates and times when it signs on. Results then
-never depend on the job's date format, which may otherwise be a two-digit-year `*MDY`.
+When it signs on, the connection asks the server for ISO dates and times, so results
+never depend on the job's date format, which may otherwise be a two-digit-year `*MDY`. It
+also asks for the super extended data formats and declares BOOLEAN support, as JTOpen does.
+
+### Column Metadata and DataTable
+
+`GetName`, `GetOrdinal` (exact match first, then case-insensitive), `GetDataTypeName` and
+`GetFieldType` describe each column. `GetSchemaTable()` returns the standard schema table:
+column name, ordinal, size (characters for strings, bytes for binary), precision and scale
+for decimal types, .NET type, nullability, and the Db2 type name and CCSID. That makes
+`DataTable.Load(reader)` and `GetColumnSchema()` work. The server does not report base
+tables or keys for a query, so those columns are empty.
+
+```csharp
+var table = new DataTable();
+table.Load(command.ExecuteReader());
+```
 
 ---
 
@@ -299,6 +332,8 @@ Console.WriteLine($"{attrs.QueueType}, max entry {attrs.MaxEntryLength} bytes");
   to a pool, exactly like `Db2Connection`. Cancelling a read that is still waiting on the
   server leaves that session unusable (the server's reply is still to come), so it is
   disconnected instead of pooled.
+- **Limits** — entries are at most 64512 bytes and keys 1 to 256 bytes; anything outside
+  that throws `ArgumentException` before a request is sent.
 - **Errors** — server rejections surface as `DataQueueException` with the raw
   `ReturnCode` and, when available, the CPF `MessageId` (e.g. `CPF9801` when the queue
   does not exist).

@@ -204,8 +204,8 @@ public class Db2Connection : DbConnection
         {
             HostServerManager = b.Pooling
                 ? await SharpSeries.Pool.ConnectionPool.GetConnectionAsync(
-                    ConnectionString, b.Server, b.Port, b.UserID, b.Password, timeout.Token, b.PoolOptions)
-                : await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token);
+                    ConnectionString, b.Server, b.Port, b.UserID, b.Password, timeout.Token, b.PoolOptions).ConfigureAwait(false)
+                : await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -215,6 +215,34 @@ public class Db2Connection : DbConnection
         // Mark as open and notify listeners
         _state = ConnectionState.Open;
         OnStateChange(new StateChangeEventArgs(ConnectionState.Closed, ConnectionState.Open));
+    }
+
+    /// <summary>
+    /// Asks the server to cancel the statement this connection is running. The request
+    /// goes over a short-lived second session, since this connection's own session is busy
+    /// waiting for the statement's reply; that reply then reports the cancellation and
+    /// the session stays usable. Returns false if the server never reported its job name.
+    /// </summary>
+    internal async Task<bool> CancelRunningStatementAsync(CancellationToken cancellationToken = default)
+    {
+        string? job = HostServerManager?.ServerJobIdentifier;
+        if (job == null) return false;
+
+        var b = _connectionStringBuilder;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (b.ConnectionTimeout > 0)
+            timeout.CancelAfter(TimeSpan.FromSeconds(b.ConnectionTimeout));
+
+        var canceller = await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token).ConfigureAwait(false);
+        try
+        {
+            await canceller.CancelJobStatementAsync(job, timeout.Token).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            canceller.Disconnect();
+        }
     }
 
     // The transaction currently active on this connection, if any.

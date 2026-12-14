@@ -50,10 +50,14 @@ public class DataQueue
         => WriteAsync(CcsidConverter.GetBytes(Connection.Ccsid, data), cancellationToken);
 
     /// <summary>
-    /// Writes a raw byte entry to the queue.
+    /// Writes a raw byte entry (at most 64512 bytes) to the queue.
     /// </summary>
+    /// <exception cref="ArgumentException">The entry is longer than 64512 bytes.</exception>
     public Task WriteAsync(byte[] data, CancellationToken cancellationToken = default)
-        => Connection.Session.WriteAsync(_nameBytes, _libraryBytes, key: null, entry: data, cancellationToken);
+    {
+        DataQueueExecutor.ValidateEntry(data);
+        return Connection.Session.WriteAsync(_nameBytes, _libraryBytes, key: null, entry: data, cancellationToken);
+    }
 
     /// <summary>
     /// Reads the oldest entry from the queue, removing it.
@@ -66,7 +70,7 @@ public class DataQueue
     public async Task<DataQueueEntry?> ReadAsync(int waitSeconds = 0, CancellationToken cancellationToken = default)
     {
         ValidateWait(waitSeconds);
-        var raw = await Connection.Session.ReadAsync(_nameBytes, _libraryBytes, new byte[2], waitSeconds, peek: false, key: null, cancellationToken);
+        var raw = await Connection.Session.ReadAsync(_nameBytes, _libraryBytes, new byte[2], waitSeconds, peek: false, key: null, cancellationToken).ConfigureAwait(false);
         return raw == null ? null : DataQueueEntry.FromRaw(raw);
     }
 
@@ -81,7 +85,7 @@ public class DataQueue
     public async Task<DataQueueEntry?> PeekAsync(int waitSeconds = 0, CancellationToken cancellationToken = default)
     {
         ValidateWait(waitSeconds);
-        var raw = await Connection.Session.ReadAsync(_nameBytes, _libraryBytes, new byte[2], waitSeconds, peek: true, key: null, cancellationToken);
+        var raw = await Connection.Session.ReadAsync(_nameBytes, _libraryBytes, new byte[2], waitSeconds, peek: true, key: null, cancellationToken).ConfigureAwait(false);
         return raw == null ? null : DataQueueEntry.FromRaw(raw);
     }
 

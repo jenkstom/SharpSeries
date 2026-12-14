@@ -301,212 +301,196 @@ namespace SharpSeries.HostServer
         }
 
         /// <summary>
-        /// Reads a raw server network reply block, searching dynamically for Column Definitions ("Format") 
-        /// and physical row bytes ("Results").
-        /// This intelligently dissects IBM's densely packed descriptor lists into C# ColumnDef definitions.
+        /// Reads the data format (column descriptions) and result data (rows) out of a reply.
+        /// Handles the original (0x3805), extended (0x380C) and super extended (0x3812)
+        /// formats with JTOpen's layouts (DBOriginalDataFormat, DBExtendedDataFormat,
+        /// DBSuperExtendedDataFormat), and original (0x3806) and extended (0x380E) result data.
+        /// A block that is truncated or inconsistent throws <see cref="InvalidDataException"/>
+        /// rather than yielding fewer rows or unnamed columns.
         /// </summary>
         public static void ParseFormatAndResults(byte[] reply, QueryResult result)
         {
-            if (reply.Length < 40) return;
-            
-            int length = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(0, 4));
-            int offset = 40; // Step over header
-            
-            // Loop through LLCP chains
-            while (offset + 6 <= reply.Length && offset < length)
+            if (reply.Length < 40) throw new InvalidDataException($"Reply is too short ({reply.Length} bytes).");
+
+            int offset = 40; // Step over header and template
+            while (offset + 6 <= reply.Length)
             {
-                int ll = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(offset, 4)); // Block length
-                if (ll < 6 || offset + ll > reply.Length) break;
-                
-                int cp = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(offset+4, 2)); // Block ID
-                int dataStart = offset + 6;
+                int ll = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(offset, 4));
+                if (ll < 6 || ll > reply.Length - offset)
+                    throw new InvalidDataException($"Reply parameter at offset {offset} declares {ll} bytes; {reply.Length - offset} remain.");
 
-                // --- Parsing Format Options / Column Definitions ---
-                // Depending on the Database version/settings, we may receive different versions of Data Map Formats.
+                int cp = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(offset + 4, 2));
+                var block = new ReadOnlySpan<byte>(reply, offset + 6, ll - 6);
 
-                if (cp == 0x3805 && ll > 8)
+                switch (cp)
                 {
-                    // Original Data Format (JTOpen: DBOriginalDataFormat)
-                    // Used mostly by legacy statements or older V5/V6 machines
-                    // Fixed header: 8 bytes, then 54-byte field descriptors
-                    int numFields = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 4, 2));
-                    int recordSize = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 6, 2));
-                    result.RowSize = recordSize;
-
-                    if (result.Columns.Count == 0) // Only initialize if not previously tracked
-                    {
-                        for (int i = 0; i < numFields; i++)
-                        {
-                            // A descriptor is 54 bytes mapping Type, scale, length, precision and column name
-                            int foff = dataStart + 10 + i * 54;
-                            if (foff + 24 > reply.Length) break;
-                            var col = new ColumnDef();
-                            col.Type = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff, 2));
-                            col.Length = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 2, 2));
-                            col.Scale = BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(foff + 4, 2));
-                            col.Precision = BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(foff + 6, 2));
-                            col.Ccsid = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 8, 2));
-                            int nameLen = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 18, 2));
-                            int nameCcsid = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 20, 2));
-                            
-                            if (nameLen > 0 && foff + 22 + nameLen <= reply.Length)
-                            {
-                                try { col.Name = CcsidConverter.GetString(nameCcsid, reply.AsSpan(foff + 22, nameLen)).TrimEnd(); }
-                                catch { col.Name = "Col" + i; }
-                            }
-                            else col.Name = "Col" + i;
-                            result.Columns.Add(col);
-                        }
-                    }
+                    case 0x3805: ParseOriginalFormat(block, result); break;
+                    case 0x380C: ParseExtendedFormat(block, result); break;
+                    case 0x3812: ParseSuperExtendedFormat(block, result); break;
+                    case 0x3806: ParseResultData(block, result, headerLength: 14, rowSizeOffset: 12, rowSizeIs32Bit: false); break;
+                    case 0x380E: ParseResultData(block, result, headerLength: 20, rowSizeOffset: 16, rowSizeIs32Bit: true); break;
                 }
-                else if (cp == 0x380C && ll > 8)
+
+                offset += ll;
+            }
+        }
+
+        private static void Need(ReadOnlySpan<byte> block, int length, string what)
+        {
+            if (block.Length < length)
+                throw new InvalidDataException($"{what} is truncated: {block.Length} bytes, {length} needed.");
+        }
+
+        private static string ReadName(ReadOnlySpan<byte> bytes, int ccsid, int index)
+        {
+            if (bytes.IsEmpty) return "";
+            try { return CcsidConverter.GetString(ccsid, bytes).TrimEnd(' '); }
+            catch (NotSupportedException) { return CcsidConverter.GetString(37, bytes).TrimEnd(' '); }
+        }
+
+        // Original data format: header of 8 bytes (consistency token, field count (2),
+        // record size (2)), then 54-byte field descriptions starting with their own length.
+        private static void ParseOriginalFormat(ReadOnlySpan<byte> block, QueryResult result)
+        {
+            Need(block, 8, "Data format");
+            int fields = BinaryPrimitives.ReadUInt16BigEndian(block.Slice(4, 2));
+            result.RowSize = BinaryPrimitives.ReadUInt16BigEndian(block.Slice(6, 2));
+            if (result.Columns.Count > 0) return;
+            Need(block, 8 + fields * 54, "Data format");
+
+            for (int i = 0; i < fields; i++)
+            {
+                var f = block.Slice(8 + i * 54, 54);
+                int nameLength = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(20, 2));
+                if (24 + nameLength > f.Length) throw new InvalidDataException($"Column {i} name overruns its description.");
+                result.Columns.Add(new ColumnDef
                 {
-                    // Extended Data Format (JTOpen: DBExtendedDataFormat)
-                    // Standard descriptor reply for V7+ DRDA
-                    int numFields = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 4, 2));
-                    int recordSize = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 6, 2));
-                    result.RowSize = recordSize;
+                    Type = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(2, 2)),
+                    Length = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(4, 2)),
+                    Scale = BinaryPrimitives.ReadInt16BigEndian(f.Slice(6, 2)),
+                    Precision = BinaryPrimitives.ReadInt16BigEndian(f.Slice(8, 2)),
+                    Ccsid = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(10, 2)),
+                    Name = ReadName(f.Slice(24, nameLength), BinaryPrimitives.ReadUInt16BigEndian(f.Slice(22, 2)), i),
+                });
+            }
+        }
 
-                    if (result.Columns.Count == 0)
-                    {
-                        int fieldBase = dataStart + 8;
-                        for (int i = 0; i < numFields; i++)
-                        {
-                            int foff = fieldBase + i * 54;
-                            if (foff + 10 > reply.Length) break;
-                            var col = new ColumnDef();
-                            col.Type = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff, 2));
-                            col.Length = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 2, 2));
-                            col.Scale = BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(foff + 4, 2));
-                            col.Precision = BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(foff + 6, 2));
-                            col.Ccsid = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 8, 2));
-                            col.Name = "Col" + i;
-                            result.Columns.Add(col);
-                        }
-                    }
-                }
-                else if (cp == 0x3812 && ll > 6)
+        // Extended data format: 16-byte header (field count and record size as 4-byte
+        // values at 4 and 12), then 64-byte field descriptions holding the name inline.
+        private static void ParseExtendedFormat(ReadOnlySpan<byte> block, QueryResult result)
+        {
+            Need(block, 16, "Extended data format");
+            int fields = BinaryPrimitives.ReadInt32BigEndian(block.Slice(4, 4));
+            result.RowSize = BinaryPrimitives.ReadInt32BigEndian(block.Slice(12, 4));
+            if (result.Columns.Count > 0) return;
+            if (fields < 0) throw new InvalidDataException($"Extended data format declares {fields} fields.");
+            Need(block, 16 + fields * 64, "Extended data format");
+
+            for (int i = 0; i < fields; i++)
+            {
+                var f = block.Slice(16 + i * 64, 64);
+                int nameLength = BinaryPrimitives.ReadInt16BigEndian(f.Slice(30, 2));
+                if (nameLength < 0 || 34 + nameLength > f.Length) throw new InvalidDataException($"Column {i} name overruns its description.");
+                result.Columns.Add(new ColumnDef
                 {
-                    // Super Extended Data Format (JTOpen: DBSuperExtendedDataFormat)
-                    // Allows handling of very large strings, CLOBs, DBCLOBs, mapping over older 2byte constraints
-                    int numFields = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(dataStart + 4, 4));
-                    int recordSize = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(dataStart + 12, 4));
-                    result.RowSize = recordSize;
+                    Type = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(2, 2)),
+                    Length = BinaryPrimitives.ReadInt32BigEndian(f.Slice(4, 4)),
+                    Scale = BinaryPrimitives.ReadInt16BigEndian(f.Slice(8, 2)),
+                    Precision = BinaryPrimitives.ReadInt16BigEndian(f.Slice(10, 2)),
+                    Ccsid = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(12, 2)),
+                    Name = ReadName(f.Slice(34, nameLength), BinaryPrimitives.ReadUInt16BigEndian(f.Slice(32, 2)), i),
+                });
+            }
+        }
 
-                    if (result.Columns.Count == 0)
-                    {
-                        int fieldBase = dataStart + 16;
-                        for (int i = 0; i < numFields; i++)
-                        {
-                            int foff = fieldBase + i * 48; // Note: Super descriptors are 48 bytes long
-                            if (foff + 14 > reply.Length) break;
-                            var col = new ColumnDef();
-                            col.Type = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 2, 2));
-                            col.Length = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(foff + 4, 4)); // 4 byte lengths!
-                            col.Scale = BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(foff + 8, 2));
-                            col.Precision = BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(foff + 10, 2));
-                            col.Ccsid = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(foff + 12, 2));
-                            col.Name = "Col" + i;
-                            result.Columns.Add(col);
-                        }
-                    }
-                }
-                
-                // --- Parsing Row Datas ---
-                
-                else if (cp == 0x3806 && ll > 14)
+        // Super extended data format: 16-byte header, 48-byte fixed field descriptions,
+        // and per field an offset/length (at 32/36 of its description) to variable
+        // LL/CP items; 0x3840 holds the column name (CCSID (2) then the name).
+        private static void ParseSuperExtendedFormat(ReadOnlySpan<byte> block, QueryResult result)
+        {
+            Need(block, 16, "Super extended data format");
+            int fields = BinaryPrimitives.ReadInt32BigEndian(block.Slice(4, 4));
+            result.RowSize = BinaryPrimitives.ReadInt32BigEndian(block.Slice(12, 4));
+            if (result.Columns.Count > 0) return;
+            if (fields < 0) throw new InvalidDataException($"Super extended data format declares {fields} fields.");
+            Need(block, 16 + fields * 48, "Super extended data format");
+
+            for (int i = 0; i < fields; i++)
+            {
+                int fixedStart = 16 + i * 48;
+                var f = block.Slice(fixedStart, 48);
+                var col = new ColumnDef
                 {
-                    // Original Result Data (JTOpen: DBOriginalData)
-                    // The actual returned grid data blocks (bytes of rows).
-                    // Header map: consistency(4) + rowCount(4) + columnCount(2) + indicatorSize(2) + rowSize(2) = 14 bytes overhead
-                    int rowCount = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(dataStart + 4, 4));
-                    int columnCount = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 8, 2));
-                    int indicatorSize = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 10, 2)); // NULL map bytes
-                    int rowSize = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 12, 2));
-                    if (rowSize > 0) result.RowSize = rowSize;
-                    
-                    int indicatorTotal = rowCount * columnCount * indicatorSize;
-                    int dataOffset = dataStart + 14 + indicatorTotal;
+                    Type = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(2, 2)),
+                    Length = BinaryPrimitives.ReadInt32BigEndian(f.Slice(4, 4)),
+                    Scale = BinaryPrimitives.ReadInt16BigEndian(f.Slice(8, 2)),
+                    Precision = BinaryPrimitives.ReadInt16BigEndian(f.Slice(10, 2)),
+                    Ccsid = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(12, 2)),
+                };
 
-                    // Null indicators are provided in a sequential array BEFORE the actual tabular row data
-                    if (indicatorSize > 0)
-                    {
-                        int indicatorOffset = dataStart + 14;
-                        for (int i = 0; i < rowCount; i++)
-                        {
-                            int[] rowIndicators = new int[columnCount];
-                            for (int j = 0; j < columnCount; j++)
-                            {
-                                if (indicatorOffset + indicatorSize <= reply.Length)
-                                {
-                                    // A negative value in an indicator frame signifies database 'NULL'
-                                    rowIndicators[j] = indicatorSize == 2
-                                        ? BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(indicatorOffset, 2))
-                                        : BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(indicatorOffset, 4));
-                                }
-                                indicatorOffset += indicatorSize;
-                            }
-                            result.NullIndicators.Add(rowIndicators);
-                        }
-                    }
+                int varStart = fixedStart + BinaryPrimitives.ReadInt32BigEndian(f.Slice(32, 4));
+                int varLength = BinaryPrimitives.ReadInt32BigEndian(f.Slice(36, 4));
+                if (varLength < 0 || varStart < 0 || varStart + varLength > block.Length)
+                    throw new InvalidDataException($"Column {i} variable information lies outside the data format.");
 
-                    // Slice the raw continuous buffer up into segmented rows
-                    for (int i = 0; i < rowCount; i++)
-                    {
-                        if (dataOffset + rowSize > reply.Length) break;
-                        byte[] rowData = new byte[rowSize];
-                        Array.Copy(reply, dataOffset, rowData, 0, rowSize);
-                        result.Rows.Add(rowData); // Stash byte arrays into result tracker structure
-                        dataOffset += rowSize;
-                    }
-                }
-                else if (cp == 0x380E && ll > 20)
+                for (int v = varStart; v + 8 <= varStart + varLength;)
                 {
-                    // Extended Result Data (JTOpen: DBExtendedData)
-                    // Same as Original, but mapping supports payloads with larger offsets natively.
-                    // Header: consistency(4) + rowCount(4) + columnCount(2) + indicatorSize(2) + reserved(4) + rowSize(4) = 20 bytes
-                    int rowCount = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(dataStart + 4, 4));
-                    int columnCount = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 8, 2));
-                    int indicatorSize = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(dataStart + 10, 2));
-                    int rowSize = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(dataStart + 16, 4));
-                    if (rowSize > 0) result.RowSize = rowSize;
-                    
-                    int indicatorTotal = rowCount * columnCount * indicatorSize;
-                    int dataOffset = dataStart + 20 + indicatorTotal;
-
-                    // Load Null Indicators
-                    if (indicatorSize > 0)
-                    {
-                        int indicatorOffset = dataStart + 20;
-                        for (int i = 0; i < rowCount; i++)
-                        {
-                            int[] rowIndicators = new int[columnCount];
-                            for (int j = 0; j < columnCount; j++)
-                            {
-                                if (indicatorOffset + indicatorSize <= reply.Length)
-                                {
-                                    rowIndicators[j] = indicatorSize == 2
-                                        ? BinaryPrimitives.ReadInt16BigEndian(reply.AsSpan(indicatorOffset, 2))
-                                        : BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(indicatorOffset, 4));
-                                }
-                                indicatorOffset += indicatorSize;
-                            }
-                            result.NullIndicators.Add(rowIndicators);
-                        }
-                    }
-
-                    // Pull physical row streams
-                    for (int i = 0; i < rowCount; i++)
-                    {
-                        if (dataOffset + rowSize > reply.Length) break;
-                        byte[] rowData = new byte[rowSize];
-                        Array.Copy(reply, dataOffset, rowData, 0, rowSize);
-                        result.Rows.Add(rowData);
-                        dataOffset += rowSize;
-                    }
+                    int itemLength = BinaryPrimitives.ReadInt32BigEndian(block.Slice(v, 4));
+                    if (itemLength < 8 || v + itemLength > varStart + varLength)
+                        throw new InvalidDataException($"Column {i} variable item at {v} is malformed.");
+                    if (BinaryPrimitives.ReadUInt16BigEndian(block.Slice(v + 4, 2)) == 0x3840)
+                        col.Name = ReadName(block.Slice(v + 8, itemLength - 8), BinaryPrimitives.ReadUInt16BigEndian(block.Slice(v + 6, 2)), i);
+                    v += itemLength;
                 }
-                
-                offset += ll; // Advance index block
+
+                result.Columns.Add(col);
+            }
+        }
+
+        // Result data: consistency token (4), row count (4), column count (2), indicator
+        // size (2), then the row size; then every row's indicators, then every row's data.
+        private static void ParseResultData(ReadOnlySpan<byte> block, QueryResult result, int headerLength, int rowSizeOffset, bool rowSizeIs32Bit)
+        {
+            if (block.IsEmpty) return; // the server sends an empty result data parameter when no rows follow
+            Need(block, headerLength, "Result data");
+            int rowCount = BinaryPrimitives.ReadInt32BigEndian(block.Slice(4, 4));
+            int columnCount = BinaryPrimitives.ReadUInt16BigEndian(block.Slice(8, 2));
+            int indicatorSize = BinaryPrimitives.ReadUInt16BigEndian(block.Slice(10, 2));
+            int rowSize = rowSizeIs32Bit
+                ? BinaryPrimitives.ReadInt32BigEndian(block.Slice(rowSizeOffset, 4))
+                : BinaryPrimitives.ReadUInt16BigEndian(block.Slice(rowSizeOffset, 2));
+
+            if (rowCount < 0 || rowSize < 0 || (indicatorSize is not (0 or 2 or 4)))
+                throw new InvalidDataException($"Result data header is invalid: {rowCount} rows of {rowSize} bytes, indicator size {indicatorSize}.");
+            if (rowCount > 0 && result.Columns.Count > 0 && columnCount != result.Columns.Count)
+                throw new InvalidDataException($"Result data has {columnCount} columns; the data format described {result.Columns.Count}.");
+
+            long indicatorBytes = (long)rowCount * columnCount * indicatorSize;
+            long dataBytes = (long)rowCount * rowSize;
+            if (headerLength + indicatorBytes + dataBytes > block.Length)
+                throw new InvalidDataException(
+                    $"Result data is truncated: {rowCount} rows need {headerLength + indicatorBytes + dataBytes} bytes, the block holds {block.Length}.");
+
+            if (rowSize > 0) result.RowSize = rowSize;
+
+            int indicatorOffset = headerLength;
+            int dataOffset = headerLength + (int)indicatorBytes;
+            for (int i = 0; i < rowCount; i++)
+            {
+                if (indicatorSize > 0)
+                {
+                    int[] indicators = new int[columnCount];
+                    for (int j = 0; j < columnCount; j++, indicatorOffset += indicatorSize)
+                    {
+                        indicators[j] = indicatorSize == 2
+                            ? BinaryPrimitives.ReadInt16BigEndian(block.Slice(indicatorOffset, 2))
+                            : BinaryPrimitives.ReadInt32BigEndian(block.Slice(indicatorOffset, 4));
+                    }
+                    result.NullIndicators.Add(indicators);
+                }
+
+                result.Rows.Add(block.Slice(dataOffset, rowSize).ToArray());
+                dataOffset += rowSize;
             }
         }
     }

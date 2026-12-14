@@ -65,6 +65,35 @@ public static class DataQueueExecutor
     public const int RcSuccess = 0xF000;
     public const int RcNoData = 0xF006;
 
+    /// <summary>Largest entry a data queue holds (the MAXLEN limit of CRTDTAQ).</summary>
+    public const int MaxEntryLength = 64512;
+
+    /// <summary>Key lengths a keyed data queue accepts.</summary>
+    public const int MinKeyLength = 1, MaxKeyLength = 256;
+
+    /// <summary>Request length of a write of <paramref name="entryLength"/> bytes with an optional key.</summary>
+    public static int WriteEntryLength(int entryLength, int? keyLength)
+        => (keyLength == null ? 48 : 54) + entryLength + (keyLength ?? 0);
+
+    /// <summary>Request length of a read with an optional key.</summary>
+    public static int ReadLength(int? keyLength) => keyLength == null ? 48 : 54 + keyLength.Value;
+
+    /// <summary>Checks an entry against the 64512-byte limit.</summary>
+    public static void ValidateEntry(byte[] entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        if (entry.Length > MaxEntryLength)
+            throw new ArgumentException($"Data queue entries are at most {MaxEntryLength} bytes (got {entry.Length}).", nameof(entry));
+    }
+
+    /// <summary>Checks a key against the 1-256 byte limit.</summary>
+    public static void ValidateKey(byte[] key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        if (key.Length < MinKeyLength || key.Length > MaxKeyLength)
+            throw new ArgumentException($"Keys must be between {MinKeyLength} and {MaxKeyLength} bytes (got {key.Length}).", nameof(key));
+    }
+
     // EBCDIC zone digits used for boolean flags in templates ('0' = 0xF0, '1' = 0xF1).
     private const byte EbcdicFalse = 0xF0;
     private const byte EbcdicTrue = 0xF1;
@@ -120,7 +149,11 @@ public static class DataQueueExecutor
     /// </summary>
     public static void WriteEntry(Memory<byte> buffer, byte[] name, byte[] library, byte[]? key, byte[] entry, out int length)
     {
-        length = (key == null ? 48 : 54) + entry.Length + (key?.Length ?? 0);
+        ValidateEntry(entry);
+        if (key != null) ValidateKey(key);
+        length = WriteEntryLength(entry.Length, key?.Length);
+        if (buffer.Length < length)
+            throw new ArgumentException($"Buffer of {buffer.Length} bytes cannot hold a {length}-byte write request.", nameof(buffer));
         HostServerSessionBase.WriteHostServerEnvelope(buffer, DataQueueServerId, (uint)length, templateLength: 22, WriteRequestId, correlation: 0);
 
         WriteQueueAndLibrary(buffer.Span, name, library);
@@ -154,7 +187,10 @@ public static class DataQueueExecutor
         if (search.Length != 2)
             throw new ArgumentException("Search operand must be exactly 2 bytes.", nameof(search));
 
-        length = key == null ? 48 : 54 + key.Length;
+        if (key != null) ValidateKey(key);
+        length = ReadLength(key?.Length);
+        if (buffer.Length < length)
+            throw new ArgumentException($"Buffer of {buffer.Length} bytes cannot hold a {length}-byte read request.", nameof(buffer));
         HostServerSessionBase.WriteHostServerEnvelope(buffer, DataQueueServerId, (uint)length, templateLength: 28, ReadRequestId, correlation: 0);
 
         WriteQueueAndLibrary(buffer.Span, name, library);
@@ -185,10 +221,12 @@ public static class DataQueueExecutor
     /// </summary>
     public static (int Rc, byte[]? MessageBytes) ParseCommonReply(byte[] reply)
     {
+        if (reply.Length < 22)
+            throw new InvalidDataException($"Data queue reply is truncated ({reply.Length} bytes).");
         int rc = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(20, 2));
 
         byte[]? messageBytes = null;
-        if (reply.Length > 22)
+        if (reply.Length >= 28)
         {
             int length = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(22, 4)) - 6;
             if (length > 0 && 28 + length <= reply.Length)
@@ -209,7 +247,7 @@ public static class DataQueueExecutor
     public static RawDataQueueEntry ParseReadReply(byte[] reply)
     {
         if (reply.Length < 58)
-            throw new InvalidOperationException($"Data queue read reply is truncated ({reply.Length} bytes).");
+            throw new InvalidDataException($"Data queue read reply is truncated ({reply.Length} bytes).");
 
         byte[]? senderInformation = null;
         if (reply[22] != EbcdicSpace)
@@ -223,10 +261,11 @@ public static class DataQueueExecutor
 
         // Walk the LLCP chain that follows the sender information area.
         int offset = 58;
-        while (offset < reply.Length - 6)
+        while (offset + 6 <= reply.Length)
         {
             int length = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(offset, 4));
-            if (length < 6) break;
+            if (length < 6 || length > reply.Length - offset)
+                throw new InvalidDataException($"Data queue read reply parameter at offset {offset} declares {length} bytes; {reply.Length - offset} remain.");
 
             ushort codePoint = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(offset + 4, 2));
             if (codePoint == EntryDataCodePoint)
@@ -258,7 +297,7 @@ public static class DataQueueExecutor
     public static (int MaxEntryLength, bool SavesSenderInformation, byte QueueType, int KeyLength, bool ForcesToAuxiliaryStorage, byte[] DescriptionBytes) ParseAttributesReply(byte[] reply)
     {
         if (reply.Length < 81)
-            throw new InvalidOperationException($"Data queue attributes reply is truncated ({reply.Length} bytes).");
+            throw new InvalidDataException($"Data queue attributes reply is truncated ({reply.Length} bytes).");
 
         int maxEntryLength = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(22, 4));
         bool savesSenderInformation = reply[26] == EbcdicTrue;

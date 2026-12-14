@@ -24,7 +24,7 @@ public class HostServerStream : IDisposable
         _port = port;
         Db2Logger.Trace($"[{nameof(HostServerStream)}] Attempting TCP connection to {_host}:{_port}");
         
-        await _client.ConnectAsync(host, port, cancellationToken);
+        await _client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
         _stream = _client.GetStream();
         
         if (_client.Client.RemoteEndPoint != null)
@@ -37,7 +37,7 @@ public class HostServerStream : IDisposable
     {
         Db2Logger.Trace($"[{nameof(HostServerStream)}] Upgrading connection to TLS/SSL for target: {targetHost}");
         var sslStream = new SslStream(_stream, false);
-        await sslStream.AuthenticateAsClientAsync(targetHost);
+        await sslStream.AuthenticateAsClientAsync(targetHost).ConfigureAwait(false);
         _stream = sslStream;
     }
 
@@ -54,12 +54,12 @@ public class HostServerStream : IDisposable
             string body = Db2Logger.IncludeSensitiveData && !redact ? ": " + Convert.ToHexString(buffer.Span) : "";
             Db2Logger.Trace($"[{nameof(HostServerStream)}] --> SEND to {_host}:{_port} [{buffer.Length} bytes]{body}");
         }
-        await _stream.WriteAsync(buffer, cancellationToken);
+        await _stream.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        int bytesRead = await _stream.ReadAsync(buffer, cancellationToken);
+        int bytesRead = await _stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
         
         if (bytesRead > 0 && Db2Logger.Level <= Db2LogLevel.Trace)
         {

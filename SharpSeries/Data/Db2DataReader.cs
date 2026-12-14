@@ -124,13 +124,10 @@ public class Db2DataReader : DbDataReader
         {
             try
             {
-                if (_cursorName != null && !_result.CursorClosedByServer)
-                {
-                    if (_result.RpbId > 0)
-                        _manager.CloseCursorAsync(_cursorName, _result.RpbId).GetAwaiter().GetResult();
-                    else
-                        _manager.CloseCursorAsync(_cursorName).GetAwaiter().GetResult();
-                }
+                // A cursor is closed through the RPB that owns it; never "the latest" cursor,
+                // which may belong to another reader.
+                if (_cursorName != null && _result.RpbId > 0 && !_result.CursorClosedByServer)
+                    _manager.CloseCursorAsync(_cursorName, _result.RpbId).GetAwaiter().GetResult();
 
                 if (_result.RpbId > 0)
                     _manager.DeleteRpbAsync(_result.RpbId).GetAwaiter().GetResult();
@@ -176,7 +173,7 @@ public class Db2DataReader : DbDataReader
         // Buffered rows are used up: fetch until a block has rows or the server says it is done.
         while (CanFetch && !_result.IsLastBlock)
         {
-            if (await _manager!.FetchNextBlockAsync(_result, cancellationToken))
+            if (await _manager!.FetchNextBlockAsync(_result, cancellationToken).ConfigureAwait(false))
             {
                 _currentIndex = 0;
                 return true;
@@ -273,6 +270,74 @@ public class Db2DataReader : DbDataReader
     /// Gets the .NET <see cref="Type"/> that <see cref="GetValue"/> returns for the column.
     /// </summary>
     public override Type GetFieldType(int ordinal) => ColumnDecoder.FieldType(Column(ordinal));
+
+    /// <summary>
+    /// Describes the result's columns in the standard schema table layout, so that
+    /// <see cref="System.Data.DataTable.Load(System.Data.IDataReader)"/> and
+    /// <see cref="DbDataReader.GetColumnSchema"/> work. Base table and key information is
+    /// not reported by the server for a query, so those columns are left empty.
+    /// </summary>
+    public override System.Data.DataTable GetSchemaTable()
+    {
+        var table = new System.Data.DataTable("SchemaTable") { Locale = System.Globalization.CultureInfo.InvariantCulture };
+        var columns = table.Columns;
+        columns.Add(SchemaTableColumn.ColumnName, typeof(string));
+        columns.Add(SchemaTableColumn.ColumnOrdinal, typeof(int));
+        columns.Add(SchemaTableColumn.ColumnSize, typeof(int));
+        columns.Add(SchemaTableColumn.NumericPrecision, typeof(short));
+        columns.Add(SchemaTableColumn.NumericScale, typeof(short));
+        columns.Add(SchemaTableColumn.DataType, typeof(Type));
+        columns.Add(SchemaTableColumn.ProviderType, typeof(int));
+        columns.Add(SchemaTableColumn.IsLong, typeof(bool));
+        columns.Add(SchemaTableColumn.AllowDBNull, typeof(bool));
+        columns.Add(SchemaTableColumn.IsUnique, typeof(bool));
+        columns.Add(SchemaTableColumn.IsKey, typeof(bool));
+        columns.Add(SchemaTableColumn.IsAliased, typeof(bool));
+        columns.Add(SchemaTableColumn.IsExpression, typeof(bool));
+        columns.Add(SchemaTableColumn.BaseSchemaName, typeof(string));
+        columns.Add(SchemaTableColumn.BaseTableName, typeof(string));
+        columns.Add(SchemaTableColumn.BaseColumnName, typeof(string));
+        columns.Add(SchemaTableOptionalColumn.IsReadOnly, typeof(bool));
+        columns.Add(SchemaTableOptionalColumn.ProviderSpecificDataType, typeof(Type));
+        columns.Add("DataTypeName", typeof(string));
+        columns.Add("Ccsid", typeof(int));
+
+        for (int i = 0; i < _result.Columns.Count; i++)
+        {
+            var col = _result.Columns[i];
+            int baseType = col.Type & ~1;
+            bool numeric = baseType is 484 or 488 or 996;
+            Type fieldType;
+            string typeName;
+            try { fieldType = ColumnDecoder.FieldType(col); typeName = ColumnDecoder.TypeName(col); }
+            catch (NotSupportedException) { fieldType = typeof(object); typeName = $"SQL TYPE {baseType}"; }
+
+            var row = table.NewRow();
+            row[SchemaTableColumn.ColumnName] = col.Name;
+            row[SchemaTableColumn.ColumnOrdinal] = i;
+            row[SchemaTableColumn.ColumnSize] = ColumnDecoder.ColumnSize(col);
+            row[SchemaTableColumn.NumericPrecision] = numeric ? (short)col.Precision : DBNull.Value;
+            row[SchemaTableColumn.NumericScale] = numeric ? (short)col.Scale : DBNull.Value;
+            row[SchemaTableColumn.DataType] = fieldType;
+            row[SchemaTableColumn.ProviderType] = baseType;
+            row[SchemaTableColumn.IsLong] = baseType is 456 or 472 or 404 or 408 or 412;
+            row[SchemaTableColumn.AllowDBNull] = ColumnDecoder.IsNullable(col);
+            row[SchemaTableColumn.IsUnique] = false;
+            row[SchemaTableColumn.IsKey] = false;
+            row[SchemaTableColumn.IsAliased] = DBNull.Value;
+            row[SchemaTableColumn.IsExpression] = DBNull.Value;
+            row[SchemaTableColumn.BaseSchemaName] = DBNull.Value;
+            row[SchemaTableColumn.BaseTableName] = DBNull.Value;
+            row[SchemaTableColumn.BaseColumnName] = col.Name;
+            row[SchemaTableOptionalColumn.IsReadOnly] = false; // so DataTable.Load leaves loaded columns editable
+            row[SchemaTableOptionalColumn.ProviderSpecificDataType] = fieldType;
+            row["DataTypeName"] = typeName;
+            row["Ccsid"] = col.Ccsid;
+            table.Rows.Add(row);
+        }
+
+        return table;
+    }
 
     private ColumnDef Column(int ordinal)
         => ordinal >= 0 && ordinal < _result.Columns.Count ? _result.Columns[ordinal] : throw new ArgumentOutOfRangeException(nameof(ordinal));

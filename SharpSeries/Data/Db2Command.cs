@@ -119,13 +119,27 @@ public class Db2Command : DbCommand
         set => _dbTransaction = value;
     }
 
+    // The connection while a statement of this command runs on it; Cancel uses it.
+    private volatile Db2Connection? _running;
+
     /// <summary>
-    /// Attempts to cancel the execution of a <see cref="DbCommand"/>.
-    /// NOTE: Not fully implemented. Usually requires issuing a socket interrupt command via DRDA.
+    /// Cancels the statement this command is running, if any: the server stops it and the
+    /// command fails with an exception. Sent over a second connection to the server, as
+    /// JTOpen does. Like other providers, Cancel never throws; if nothing is running or
+    /// the cancel cannot be delivered, nothing happens.
     /// </summary>
     public override void Cancel()
     {
-        // TODO: Issue an interrupt socket command
+        var connection = _running;
+        if (connection == null) return;
+        try
+        {
+            connection.CancelRunningStatementAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            SharpSeries.Logging.Db2Logger.Warn($"[{nameof(Db2Command)}] Cancel could not be delivered: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -136,18 +150,23 @@ public class Db2Command : DbCommand
     /// <exception cref="InvalidOperationException">
     /// Thrown if the connection is missing, closed, or set to read-only mode.
     /// </exception>
-    public override int ExecuteNonQuery()
+    /// <exception cref="TimeoutException">The statement ran longer than <see cref="CommandTimeout"/>.</exception>
+    public override int ExecuteNonQuery() => ExecuteNonQueryAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>
+    /// Asynchronously executes a statement and returns the number of rows affected.
+    /// Cancelling the token cancels the statement on the server.
+    /// </summary>
+    public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
     {
-        if (_dbConnection is not Db2Connection db2conn || db2conn.HostServerManager == null)
-            throw new InvalidOperationException("Connection not set or closed");
+        var db2conn = OpenConnection();
 
         // Prevent modification commands if the connection is in read-only mode
         if (db2conn.IsReadOnly)
             throw new InvalidOperationException("Connection is read-only. ExecuteNonQuery is not allowed.");
 
         string sql = ResolveSql();
-        // Dispatches the non-query command to the host server network manager
-        return db2conn.HostServerManager.ExecuteSqlAsync(sql).GetAwaiter().GetResult();
+        return RunAsync(db2conn, (manager, ct) => manager.ExecuteSqlAsync(sql, ct), cancellationToken);
     }
 
     /// <summary>
@@ -155,23 +174,28 @@ public class Db2Command : DbCommand
     /// Additional columns or rows are ignored.
     /// </summary>
     /// <returns>The first column of the first row in the result set, or null if the result set is empty.</returns>
-    public override object? ExecuteScalar()
+    public override object? ExecuteScalar() => ExecuteScalarAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>
+    /// Asynchronously returns the first column of the first row, or null if there is none.
+    /// </summary>
+    public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
-        using var reader = ExecuteDbDataReader(CommandBehavior.Default);
-        if (reader.Read() && reader.FieldCount > 0)
-        {
+        await using var reader = await ExecuteDbDataReaderAsync(CommandBehavior.Default, cancellationToken).ConfigureAwait(false);
+        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false) && reader.FieldCount > 0)
             return reader.GetValue(0);
-        }
-        return null; // Return null if nothing found
+        return null;
     }
 
     /// <summary>
-    /// Creates a prepared version of the command on the data source.
-    /// NOTE: Optimization hook for future implementation using PRPSQLSTT DRDA command.
+    /// Checks that the command can run: an open connection, and (with parameters) as many
+    /// parameter markers as parameters. Statements are prepared by the server each time
+    /// they run; there is no separate server-side prepared statement to create here.
     /// </summary>
     public override void Prepare()
     {
-        // TODO: Issue PRPSQLSTT early to pre-compile the SQL statement on the host server
+        OpenConnection();
+        ResolveSql();
     }
 
     /// <summary>
@@ -185,22 +209,86 @@ public class Db2Command : DbCommand
 
     /// <summary>
     /// Executes the command text against the connection and returns a <see cref="DbDataReader"/>.
+    /// On a read-only connection only queries are allowed (see <see cref="IsReadOnlyQuery"/>).
     /// </summary>
     /// <param name="behavior">One of the <see cref="CommandBehavior"/> values.</param>
     /// <returns>A <see cref="DbDataReader"/> object.</returns>
     /// <exception cref="InvalidOperationException">Thrown if the connection is not set or is closed.</exception>
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
-    {
-        if (_dbConnection is not Db2Connection db2conn || db2conn.HostServerManager == null)
-            throw new InvalidOperationException("Connection not set or closed");
+        => ExecuteDbDataReaderAsync(behavior, CancellationToken.None).GetAwaiter().GetResult();
 
+    /// <summary>
+    /// Asynchronously opens the query and returns a reader over its rows. Cancelling the
+    /// token cancels the query on the server.
+    /// </summary>
+    protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
+    {
+        var db2conn = OpenConnection();
         string sql = ResolveSql();
-        
-        // Execute the query synchronously over the underlying asynchronous host server API
-        var res = db2conn.HostServerManager.OpenQueryAsync(sql).GetAwaiter().GetResult();
-        
-        // Wrap the network response into an ADO.NET DataReader
-        return new Db2DataReader(res, db2conn.HostServerManager);
+
+        if (db2conn.IsReadOnly && !IsReadOnlyQuery(sql))
+            throw new InvalidOperationException("Connection is read-only. Only a single SELECT, VALUES or WITH query that does not change data is allowed.");
+
+        var manager = db2conn.HostServerManager!;
+        var res = await RunAsync(db2conn, (m, ct) => m.OpenQueryAsync(sql, ct), cancellationToken).ConfigureAwait(false);
+        return new Db2DataReader(res, manager);
+    }
+
+    private Db2Connection OpenConnection()
+        => _dbConnection is Db2Connection db2conn && db2conn.HostServerManager != null
+            ? db2conn
+            : throw new InvalidOperationException("Connection not set or closed");
+
+    // After asking the server to cancel, how long to wait for the statement's reply before
+    // abandoning the session (it is then discarded rather than pooled).
+    internal static TimeSpan CancelGrace = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Runs one server operation under <see cref="CommandTimeout"/> and the caller's token.
+    /// Either one first cancels the statement on the server, which answers with an error
+    /// and leaves the session usable. If no reply comes within a grace period the wait is
+    /// abandoned, which marks the session broken.
+    /// </summary>
+    private async Task<T> RunAsync<T>(Db2Connection connection, Func<SharpSeries.HostServer.HostServerConnectionManager, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var manager = connection.HostServerManager!;
+
+        using var abandon = new CancellationTokenSource();
+        int reason = 0; // 1 = timed out, 2 = cancelled by the caller
+        void Trigger(int why)
+        {
+            if (Interlocked.CompareExchange(ref reason, why, 0) != 0) return;
+            _ = Task.Run(async () =>
+            {
+                try { await connection.CancelRunningStatementAsync().ConfigureAwait(false); }
+                catch (Exception ex) { SharpSeries.Logging.Db2Logger.Warn($"[{nameof(Db2Command)}] Cancel could not be delivered: {ex.Message}"); }
+                try { abandon.CancelAfter(CancelGrace); } catch (ObjectDisposedException) { }
+            });
+        }
+
+        using var timer = _commandTimeout > 0
+            ? new Timer(_ => Trigger(1), null, TimeSpan.FromSeconds(_commandTimeout), Timeout.InfiniteTimeSpan)
+            : null;
+        using var registration = cancellationToken.Register(() => Trigger(2));
+
+        _running = connection;
+        try
+        {
+            return await operation(manager, abandon.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (Volatile.Read(ref reason) == 1)
+        {
+            throw new TimeoutException($"The command did not complete within its CommandTimeout of {_commandTimeout} seconds and was cancelled.", ex);
+        }
+        catch (Exception ex) when (Volatile.Read(ref reason) == 2)
+        {
+            throw new OperationCanceledException("The command was cancelled.", ex, cancellationToken);
+        }
+        finally
+        {
+            _running = null;
+        }
     }
 
     /// <summary>
@@ -307,6 +395,56 @@ public class Db2Command : DbCommand
             throw new InvalidOperationException($"The command text has {paramIndex} parameter marker(s) but {parameters.Count} parameter(s) were supplied.");
 
         return result.ToString();
+    }
+
+    /// <summary>
+    /// Decides whether a statement only reads data, for read-only connections: it must be
+    /// a single SELECT, VALUES or WITH query with no data-change table reference
+    /// (SELECT ... FROM FINAL/NEW/OLD TABLE (INSERT ...)). Literals, delimited identifiers
+    /// and comments are ignored. Functions or procedures with side effects that a query
+    /// calls cannot be detected; restrict those with object authority on the server.
+    /// </summary>
+    internal static bool IsReadOnlyQuery(string sql)
+    {
+        // Mask literals, delimited identifiers and comments so their contents cannot match.
+        var masked = new StringBuilder(sql.Length);
+        for (int i = 0; i < sql.Length;)
+        {
+            char c = sql[i];
+            if (c == '\'' || c == '"')
+            {
+                int close = i + 1;
+                while (close < sql.Length && !(sql[close] == c && !(close + 1 < sql.Length && sql[close + 1] == c)))
+                    close += sql[close] == c ? 2 : 1;
+                masked.Append(c == '"' ? " X " : " '' ");
+                i = Math.Min(close + 1, sql.Length);
+            }
+            else if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
+            {
+                int end = sql.IndexOfAny(new[] { '\r', '\n' }, i);
+                i = end < 0 ? sql.Length : end;
+                masked.Append(' ');
+            }
+            else if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
+            {
+                int end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                i = end < 0 ? sql.Length : end + 2;
+                masked.Append(' ');
+            }
+            else
+            {
+                masked.Append(char.ToUpperInvariant(c));
+                i++;
+            }
+        }
+
+        string text = masked.ToString().Trim().TrimEnd(';').TrimEnd();
+        if (text.Contains(';')) return false; // more than one statement
+
+        string start = text.TrimStart('(', ' ', '\t', '\r', '\n');
+        bool isQuery = System.Text.RegularExpressions.Regex.IsMatch(start, @"^(SELECT|VALUES|WITH)\b");
+        bool changesData = System.Text.RegularExpressions.Regex.IsMatch(text, @"\b(FINAL|NEW|OLD)\s+TABLE\s*\(");
+        return isQuery && !changesData;
     }
 
     /// <summary>

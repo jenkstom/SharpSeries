@@ -20,10 +20,10 @@ public class DatabaseFlowTests
     // as the first statement of the new one, with no commit after it.
     private static readonly ushort[] Begin = { Commit, CreateRpb, PrepareExecute, DeleteRpb };
 
-    private static async Task<Db2Connection> OpenAsync(FakeDatabaseServer server)
+    private static async Task<Db2Connection> OpenAsync(FakeDatabaseServer server, string extra = "")
     {
         // A unique server name gives each test its own pool queue.
-        var connection = new Db2Connection($"Server=fake-{Guid.NewGuid():N};User ID=TEST;Password=x");
+        var connection = new Db2Connection($"Server=fake-{Guid.NewGuid():N};User ID=TEST;Password=x;{extra}");
         var session = await TestDatabaseSession.AttachAsync(server);
         ConnectionPool.ReturnConnection(connection.ConnectionString, session);
         await connection.OpenAsync();
@@ -430,5 +430,132 @@ public class DatabaseFlowTests
             Assert.Equal(-1, request.AsSpan().IndexOf(qzdapkg));
             Assert.Equal(-1, request.AsSpan().IndexOf(qgpl));
         }
+    }
+
+    [Theory]
+    [InlineData("UPDATE T SET N = 1")]
+    [InlineData("CALL MYLIB.MYPROC()")]
+    [InlineData("SELECT * FROM FINAL TABLE (INSERT INTO T VALUES (1))")]
+    public async Task ReadOnlyConnectionRefusesStatementsThatChangeDataThroughExecuteReader(string sql)
+    {
+        using var server = new FakeDatabaseServer();
+        using var connection = await OpenAsync(server, "Read Only=true");
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+
+        var ex = Assert.Throws<InvalidOperationException>(() => cmd.ExecuteReader());
+        Assert.Contains("read-only", ex.Message);
+        Assert.Throws<InvalidOperationException>(() => cmd.ExecuteScalar());
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task ReadOnlyConnectionStillRunsQueries()
+    {
+        using var server = new FakeDatabaseServer();
+        server.Blocks.Enqueue(new RowBlock(new[] { 7 }));
+        using var connection = await OpenAsync(server, "Read Only=true");
+        Assert.Equal(new[] { 7 }, ReadAll(connection));
+    }
+
+    [Fact]
+    public async Task CommandTimeoutStopsWaitingAndThrowsTimeoutException()
+    {
+        var grace = Db2Command.CancelGrace;
+        Db2Command.CancelGrace = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            using var server = new FakeDatabaseServer();
+            using var connection = await OpenAsync(server);
+            server.HoldReplies = new TaskCompletionSource();
+
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "UPDATE T SET N = 1";
+            cmd.CommandTimeout = 1;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await Assert.ThrowsAsync<TimeoutException>(() => cmd.ExecuteNonQueryAsync());
+            Assert.InRange(watch.Elapsed, TimeSpan.FromSeconds(0.9), TimeSpan.FromSeconds(10));
+            server.HoldReplies.SetResult();
+
+            // The fake server cannot take a cancel, so the wait was abandoned: the session
+            // may hold a late reply and must not be pooled.
+            connection.Close();
+            Assert.Equal(0, IdleSessions(connection));
+        }
+        finally
+        {
+            Db2Command.CancelGrace = grace;
+        }
+    }
+
+    [Fact]
+    public async Task CancellingTheTokenOfAnExecuteThrowsOperationCanceled()
+    {
+        var grace = Db2Command.CancelGrace;
+        Db2Command.CancelGrace = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            using var server = new FakeDatabaseServer();
+            using var connection = await OpenAsync(server);
+            server.HoldReplies = new TaskCompletionSource();
+
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT N FROM T";
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cmd.ExecuteReaderAsync(cts.Token));
+            server.HoldReplies.SetResult();
+        }
+        finally
+        {
+            Db2Command.CancelGrace = grace;
+        }
+    }
+
+    [Fact]
+    public async Task CancelWithNothingRunningDoesNothing()
+    {
+        using var server = new FakeDatabaseServer();
+        using var connection = await OpenAsync(server);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "UPDATE T SET N = 1";
+        cmd.Cancel();
+        cmd.ExecuteNonQuery();
+        Assert.Equal(new[] { "UPDATE T SET N = 1" }, server.ExecutedSql);
+    }
+
+    [Fact]
+    public async Task PrepareChecksTheParametersWithoutRunningAnything()
+    {
+        using var server = new FakeDatabaseServer();
+        using var connection = await OpenAsync(server);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "UPDATE T SET N = ? WHERE N = ?";
+        var p = cmd.CreateParameter(); p.Value = 1; cmd.Parameters.Add(p);
+        Assert.Throws<InvalidOperationException>(() => cmd.Prepare());
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task SchemaTableDescribesTheColumnsAndDataTableLoadWorks()
+    {
+        using var server = new FakeDatabaseServer();
+        server.Blocks.Enqueue(new RowBlock(new[] { 4, 5 }));
+        using var connection = await OpenAsync(server);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT N FROM T";
+        using var reader = cmd.ExecuteReader();
+
+        var schema = reader.GetSchemaTable();
+        var row = Assert.Single(schema.Rows.Cast<DataRow>());
+        Assert.Equal("N", row["ColumnName"]);
+        Assert.Equal(0, row["ColumnOrdinal"]);
+        Assert.Equal(typeof(int), row["DataType"]);
+        Assert.Equal("INTEGER", row["DataTypeName"]);
+        Assert.Equal(4, row["ColumnSize"]);
+
+        var table = new DataTable();
+        table.Load(reader);
+        Assert.Equal(new[] { 4, 5 }, table.Rows.Cast<DataRow>().Select(r => (int)r["N"]));
+        table.Rows[0]["N"] = 9; // loaded columns stay editable
     }
 }

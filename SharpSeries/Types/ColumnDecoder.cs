@@ -104,6 +104,23 @@ public static class ColumnDecoder
     };
 
     /// <summary>The Db2 name of a column's data type.</summary>
+    /// <summary>
+    /// The declared size of a column as ADO.NET reports it: characters for character and
+    /// graphic strings, bytes for binary strings, and the storage size for other types.
+    /// The row buffer slot of a varying-length column includes its 2-byte length prefix.
+    /// </summary>
+    public static int ColumnSize(ColumnDef col) => (col.Type & ~1) switch
+    {
+        448 or 456 or 908 => col.Length - 2,       // VARCHAR, LONG VARCHAR, VARBINARY
+        904 => col.Length - 2,                      // ROWID
+        468 => col.Length / 2,                      // GRAPHIC
+        464 or 472 => (col.Length - 2) / 2,         // VARGRAPHIC, LONG VARGRAPHIC
+        _ => col.Length,
+    };
+
+    /// <summary>Whether the column type allows nulls: the low bit of the SQL type.</summary>
+    public static bool IsNullable(ColumnDef col) => (col.Type & 1) == 1;
+
     public static string TypeName(ColumnDef col) => (col.Type & ~1) switch
     {
         452 => col.Ccsid == BinaryCcsid ? "CHAR FOR BIT DATA" : "CHAR",

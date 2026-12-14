@@ -107,21 +107,21 @@ public abstract class HostServerSessionBase
 
         // 1. Port Mapper Enquiry
         // IBM i uses a server mapper running on port 449 to dynamically assign ports to services.
-        int port = await ResolveServicePortAsync(host, ServiceName, FallbackPort, cancellationToken);
+        int port = await ResolveServicePortAsync(host, ServiceName, FallbackPort, cancellationToken).ConfigureAwait(false);
 
         Db2Logger.Info($"[{GetType().Name}] Server Mapper returned {ServiceName} port: {port}");
 
         // 2. Physical TCP Connection
         _stream = new HostServerStream();
-        await _stream.ConnectAsync(host, port, cancellationToken);
+        await _stream.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
 
         // 3. Handshake Step 1: Exchange Random Seeds
         // Both the client and server generate 8-byte random seeds.
         // These seeds are combined with the user and password to prevent replay attacks.
         Db2Logger.Debug($"[{GetType().Name}] Performing Step 1: Exchange Random Seeds (0x7001)");
         System.Security.Cryptography.RandomNumberGenerator.Fill(_clientSeed);
-        await SendRandomSeedsRequestAsync(_clientSeed, cancellationToken);
-        var reply7001 = await ReceiveReplyWithBodyAsync(SeedExchangeReplyId, cancellationToken)
+        await SendRandomSeedsRequestAsync(_clientSeed, cancellationToken).ConfigureAwait(false);
+        var reply7001 = await ReceiveReplyWithBodyAsync(SeedExchangeReplyId, cancellationToken).ConfigureAwait(false)
             ?? throw new IOException("Host Server closed the connection during the seed exchange.");
 
         if (reply7001.Length < 32)
@@ -139,10 +139,10 @@ public abstract class HostServerSessionBase
         // 4. Handshake Step 2: Start Server Challenge
         // Send the hashed credentials back to the server.
         Db2Logger.Debug($"[{GetType().Name}] Performing Step 2: Start Server Challenge (0x7002)");
-        await SendStartServerChallengeAsync(user, password, _clientSeed, _serverSeed, passwordLevel, cancellationToken);
+        await SendStartServerChallengeAsync(user, password, _clientSeed, _serverSeed, passwordLevel, cancellationToken).ConfigureAwait(false);
 
         // Wait for the final authentication reply
-        var reply2800 = await ReceiveReplyWithBodyAsync(StartServerReplyId, cancellationToken);
+        var reply2800 = await ReceiveReplyWithBodyAsync(StartServerReplyId, cancellationToken).ConfigureAwait(false);
 
         // Check for valid response envelope
         if (reply2800 == null || reply2800.Length < 24)
@@ -170,19 +170,19 @@ public abstract class HostServerSessionBase
         try
         {
             using var mapperStream = new HostServerStream();
-            await mapperStream.ConnectAsync(host, ServerMapperPort, cancellationToken);
+            await mapperStream.ConnectAsync(host, ServerMapperPort, cancellationToken).ConfigureAwait(false);
 
             Db2Logger.Debug($"[{GetType().Name}] Sending Server Mapper Request for service '{serviceName}'...");
 
             // The request is the plain ASCII service name; the mapper handles one request per socket.
-            await mapperStream.WriteAsync(BuildServiceMapperRequest(serviceName), cancellationToken);
+            await mapperStream.WriteAsync(BuildServiceMapperRequest(serviceName), cancellationToken).ConfigureAwait(false);
 
             // The reply is 5 bytes: '+' (0x2B) followed by the 4-byte big-endian port number.
             byte[] buffer = new byte[5];
             int bytesRead = 0;
             while (bytesRead < 5)
             {
-                int r = await mapperStream.ReadAsync(buffer.AsMemory(bytesRead, 5 - bytesRead), cancellationToken);
+                int r = await mapperStream.ReadAsync(buffer.AsMemory(bytesRead, 5 - bytesRead), cancellationToken).ConfigureAwait(false);
                 if (r == 0) break; // Stream ended
                 bytesRead += r;
             }
@@ -222,7 +222,7 @@ public abstract class HostServerSessionBase
         // Inject the 8-byte client seed payload
         Array.Copy(clientSeed, 0, packet, 20, 8);
 
-        await SendPacketAsync(packet, cancellationToken);
+        await SendPacketAsync(packet, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -329,14 +329,14 @@ public abstract class HostServerSessionBase
         Array.Copy(userEbcdicBytes, 0, packet, offset + 6, userEbcdicBytes.Length);
 
         // Never dumped to the log: the token can be attacked offline.
-        await SendPacketAsync(packet, cancellationToken, redact: true);
+        await SendPacketAsync(packet, cancellationToken, redact: true).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Helper to await a specific reply packet without returning a body payload.
     /// </summary>
     protected async Task<byte[]> ReceiveReplyAsync(ushort expectedReplyCodePoint, CancellationToken cancellationToken)
-        => await ReceiveReplyWithBodyAsync(expectedReplyCodePoint, cancellationToken)
+        => await ReceiveReplyWithBodyAsync(expectedReplyCodePoint, cancellationToken).ConfigureAwait(false)
            ?? throw new IOException("Host Server closed the connection before replying.");
 
     /// <summary>
@@ -354,7 +354,7 @@ public abstract class HostServerSessionBase
 
             // Packet boundary framing logic: First 4 bytes explicitly dictate the entire packet length.
             byte[] header = new byte[4];
-            int bytesRead = await ReadFullyAsync(header, 0, 4, cancellationToken);
+            int bytesRead = await ReadFullyAsync(header, 0, 4, cancellationToken).ConfigureAwait(false);
             if (bytesRead == 0)
             {
                 Db2Logger.Warn($"[{GetType().Name}] Received 0 bytes (connection closed by server?)");
@@ -372,7 +372,7 @@ public abstract class HostServerSessionBase
             // then loop until it is all here: TCP may deliver it in pieces.
             byte[] result = new byte[totalLength];
             header.CopyTo(result, 0);
-            bytesRead = 4 + await ReadFullyAsync(result, 4, totalLength - 4, cancellationToken);
+            bytesRead = 4 + await ReadFullyAsync(result, 4, totalLength - 4, cancellationToken).ConfigureAwait(false);
             if (bytesRead < totalLength)
                 throw new IOException($"Host Server closed the connection after {bytesRead} of {totalLength} reply bytes.");
 
@@ -410,7 +410,7 @@ public abstract class HostServerSessionBase
         int total = 0;
         while (total < count)
         {
-            int r = await _stream!.ReadAsync(buffer.AsMemory(offset + total, count - total), cancellationToken);
+            int r = await _stream!.ReadAsync(buffer.AsMemory(offset + total, count - total), cancellationToken).ConfigureAwait(false);
             if (r == 0) break; // Stream ended
             total += r;
         }
@@ -444,7 +444,7 @@ public abstract class HostServerSessionBase
 
         try
         {
-            await _stream.WriteAsync(packet, cancellationToken, redact);
+            await _stream.WriteAsync(packet, cancellationToken, redact).ConfigureAwait(false);
         }
         catch
         {

@@ -36,8 +36,8 @@ public class DataQueueConnectionManager : HostServerSessionBase
     /// </summary>
     public override async Task ConnectAndAuthenticateAsync(string host, string user, string password, CancellationToken cancellationToken = default)
     {
-        await base.ConnectAndAuthenticateAsync(host, user, password, cancellationToken);
-        await ExchangeAttributesAsync(cancellationToken);
+        await base.ConnectAndAuthenticateAsync(host, user, password, cancellationToken).ConfigureAwait(false);
+        await ExchangeAttributesAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -48,9 +48,9 @@ public class DataQueueConnectionManager : HostServerSessionBase
     {
         byte[] packet = new byte[26];
         DataQueueExecutor.WriteExchangeAttributes(packet, out int length);
-        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken);
+        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.ExchangeAttributesReplyId, cancellationToken)
+        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.ExchangeAttributesReplyId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Data queue server dropped the connection during the exchange-attributes handshake.");
 
         if (DataQueueExecutor.GetReplyId(reply) == DataQueueExecutor.CommonReplyId)
@@ -68,11 +68,13 @@ public class DataQueueConnectionManager : HostServerSessionBase
     {
         Db2Logger.Trace($"[{nameof(DataQueueConnectionManager)}] Write {entry.Length} bytes to data queue.");
 
-        byte[] packet = new byte[70_000 + (key?.Length ?? 0)];
+        DataQueueExecutor.ValidateEntry(entry);
+        if (key != null) DataQueueExecutor.ValidateKey(key);
+        byte[] packet = new byte[DataQueueExecutor.WriteEntryLength(entry.Length, key?.Length)];
         DataQueueExecutor.WriteEntry(packet, name, library, key, entry, out int length);
-        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken);
+        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.CommonReplyId, cancellationToken)
+        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.CommonReplyId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Data queue server dropped the connection during write.");
 
         if (DataQueueExecutor.GetReplyId(reply) != DataQueueExecutor.CommonReplyId)
@@ -92,11 +94,11 @@ public class DataQueueConnectionManager : HostServerSessionBase
     {
         Db2Logger.Trace($"[{nameof(DataQueueConnectionManager)}] {(peek ? "Peek" : "Read")} (wait={wait}) from data queue.");
 
-        byte[] packet = new byte[54 + 256];
+        byte[] packet = new byte[DataQueueExecutor.ReadLength(key?.Length)];
         DataQueueExecutor.WriteRead(packet, name, library, search, wait, peek, key, out int length);
-        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken);
+        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.ReadReplyId, cancellationToken)
+        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.ReadReplyId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Data queue server dropped the connection during read.");
 
         ushort replyId = DataQueueExecutor.GetReplyId(reply);
@@ -126,9 +128,9 @@ public class DataQueueConnectionManager : HostServerSessionBase
 
         byte[] packet = new byte[40];
         DataQueueExecutor.WriteQueryAttributes(packet, name, library, out int length);
-        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken);
+        await SendPacketAsync(packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
 
-        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.QueryAttributesReplyId, cancellationToken)
+        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.QueryAttributesReplyId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Data queue server dropped the connection during query attributes.");
 
         ushort replyId = DataQueueExecutor.GetReplyId(reply);

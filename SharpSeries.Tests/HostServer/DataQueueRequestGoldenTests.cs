@@ -175,4 +175,36 @@ public class DataQueueRequestGoldenTests
         Assert.Equal(56, length);
         Assert.Equal(expected, buffer.AsSpan(0, length).ToArray());
     }
+
+    [Fact]
+    public void LargestEntryFitsAndOneByteMoreIsRefused()
+    {
+        byte[] largest = new byte[DataQueueExecutor.MaxEntryLength];
+        byte[] buffer = new byte[DataQueueExecutor.WriteEntryLength(largest.Length, null)];
+        DataQueueExecutor.WriteEntry(buffer, Name, Library, key: null, largest, out int length);
+        Assert.Equal(48 + 64512, length);
+
+        var ex = Assert.Throws<ArgumentException>(() =>
+            DataQueueExecutor.WriteEntry(new byte[70_000], Name, Library, key: null, new byte[64513], out _));
+        Assert.Contains("64512", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(257)]
+    public void KeysOutsideOneTo256BytesAreRefused(int keyLength)
+    {
+        byte[] key = new byte[keyLength];
+        Assert.Throws<ArgumentException>(() => DataQueueExecutor.WriteEntry(new byte[1024], Name, Library, key, new byte[1], out _));
+        Assert.Throws<ArgumentException>(() => DataQueueExecutor.WriteRead(new byte[1024], Name, Library, new byte[2], 0, false, key, out _));
+    }
+
+    [Fact]
+    public void LongestKeyIsAccepted()
+    {
+        byte[] key = new byte[256];
+        byte[] buffer = new byte[DataQueueExecutor.ReadLength(key.Length)];
+        DataQueueExecutor.WriteRead(buffer, Name, Library, new byte[2], 0, false, key, out int length);
+        Assert.Equal(54 + 256, length);
+    }
 }

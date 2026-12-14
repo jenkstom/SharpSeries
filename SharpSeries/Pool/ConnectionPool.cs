@@ -33,7 +33,7 @@ public static class ConnectionPool
             connectionString,
             ct => CreateAsync(host, port, user, password, ct),
             cancellationToken,
-            options);
+            options).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -44,7 +44,7 @@ public static class ConnectionPool
         var newConnection = new HostServerConnectionManager();
         try
         {
-            await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, cancellationToken);
+            await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, cancellationToken).ConfigureAwait(false);
             return newConnection;
         }
         catch

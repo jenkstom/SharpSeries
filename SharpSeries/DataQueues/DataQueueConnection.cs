@@ -98,7 +98,7 @@ public sealed class DataQueueConnection : IDisposable
             var session = new DataQueueConnectionManager();
             try
             {
-                await session.ConnectAndAuthenticateAsync(b.Server, b.UserID, b.Password, ct);
+                await session.ConnectAndAuthenticateAsync(b.Server, b.UserID, b.Password, ct).ConfigureAwait(false);
                 return session;
             }
             catch
@@ -111,8 +111,8 @@ public sealed class DataQueueConnection : IDisposable
         try
         {
             _session = b.Pooling
-                ? await HostServerConnectionPool<DataQueueConnectionManager>.GetConnectionAsync(PoolKey, CreateAsync, timeout.Token, b.PoolOptions)
-                : await CreateAsync(timeout.Token);
+                ? await HostServerConnectionPool<DataQueueConnectionManager>.GetConnectionAsync(PoolKey, CreateAsync, timeout.Token, b.PoolOptions).ConfigureAwait(false)
+                : await CreateAsync(timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

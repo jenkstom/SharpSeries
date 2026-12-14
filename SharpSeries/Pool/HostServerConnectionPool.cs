@@ -61,7 +61,7 @@ public static class HostServerConnectionPool<TSession> where TSession : HostServ
         options ??= PoolOptions.Default;
         var pool = PoolFor(poolKey, options);
 
-        if (!await pool.Slots.WaitAsync(options.AcquireTimeout, cancellationToken))
+        if (!await pool.Slots.WaitAsync(options.AcquireTimeout, cancellationToken).ConfigureAwait(false))
             throw new TimeoutException(
                 $"No connection became free within {options.AcquireTimeout.TotalSeconds:0} seconds: all {options.MaxPoolSize} pooled connections are in use. " +
                 "Close connections promptly (a using block), or raise 'Max Pool Size'.");
@@ -83,7 +83,7 @@ public static class HostServerConnectionPool<TSession> where TSession : HostServ
             }
 
             Db2Logger.Info($"[{nameof(HostServerConnectionPool<TSession>)}] No idle session. Creating a new physical session.");
-            var session = await factory(cancellationToken);
+            var session = await factory(cancellationToken).ConfigureAwait(false);
             pool.Leased[session] = 0;
             return session;
         }

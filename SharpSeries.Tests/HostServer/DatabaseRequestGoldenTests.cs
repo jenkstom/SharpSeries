@@ -128,22 +128,24 @@ public class DatabaseRequestGoldenTests
     }
 
     [Fact]
-    public void ConnectRequestsIsoDateAndTimeFormats()
+    public void ConnectSetsIsoDatesSuperExtendedFormatsAndClientSupport()
     {
-        byte[] buffer = new byte[HostServerConnectionManager.SetDateTimeFormatPacketLength];
-        HostServerConnectionManager.WriteSetDateTimeFormat(buffer);
+        byte[] buffer = new byte[HostServerConnectionManager.ConnectAttributesPacketLength];
+        HostServerConnectionManager.WriteConnectAttributes(buffer);
 
         byte[] expected = Concat(
-            new byte[] { 0x00, 0x00, 0x00, 0x38 },   // total length 56
+            new byte[] { 0x00, 0x00, 0x00, 0x49 },   // total length 73
             new byte[] { 0x00, 0x00, 0xE0, 0x04 },   // header ID, server ID: database
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
             new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
             new byte[] { 0x00, 0x14, 0x1F, 0x80 },   // template length 20, ReqRep ID: set SQL attributes
-            new byte[] { 0x80, 0x00, 0x00, 0x00 },   // ORS: return data
+            new byte[] { 0x81, 0x00, 0x00, 0x00 },   // ORS: return data, server attributes
             new byte[12],                            // reserved, handles: connection level
-            new byte[] { 0x00, 0x00, 0x00, 0x02 },   // descriptor handle, parameter count 2
+            new byte[] { 0x00, 0x00, 0x00, 0x04 },   // descriptor handle, parameter count 4
             new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x07, 0x00, 0x05 },  // date format: ISO
-            new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x09, 0x00, 0x02 }); // time format: ISO
+            new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x09, 0x00, 0x02 },  // time format: ISO
+            new byte[] { 0x00, 0x00, 0x00, 0x07, 0x38, 0x21, 0xF2 },        // super extended data formats
+            new byte[] { 0x00, 0x00, 0x00, 0x0A, 0x38, 0x25, 0xF6, 0x00, 0x00, 0x00 }); // client support information
 
         Assert.Equal(expected, buffer);
     }
@@ -198,5 +200,24 @@ public class DatabaseRequestGoldenTests
         Assert.Equal(6, BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(38, 2)));
         Assert.Equal(new ushort[] { 0x3806, 0x3831, 0x3812, 0x380A, 0x3809, 0x3829 }, CodePoints(buffer, length));
         Assert.Equal(length, BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(0, 4)));
+    }
+
+    [Fact]
+    public void CancelNamesTheServerJobRunningTheStatement()
+    {
+        byte[] buffer = new byte[128];
+        HostServerConnectionManager.WriteCancel(buffer, "QZDASOINITQUSER     046869", out int length);
+        byte[] expected = Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x4C },   // total length 76
+            new byte[] { 0x00, 0x00, 0xE0, 0x04 },   // header ID, server ID: database
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
+            new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
+            new byte[] { 0x00, 0x14, 0x18, 0x18 },   // template length 20, ReqRep ID: cancel
+            new byte[] { 0x80, 0x00, 0x00, 0x00 },   // ORS: return data
+            new byte[12],                            // reserved, handles
+            new byte[] { 0x00, 0x00, 0x00, 0x01 },   // descriptor handle, parameter count 1
+            new byte[] { 0x00, 0x00, 0x00, 0x24, 0x38, 0x26, 0x00, 0x25, 0x00, 0x1A }, // LL 36, job identifier, CCSID 37, length 26
+            SharpSeries.Encoding.CcsidConverter.GetBytes(37, "QZDASOINITQUSER     046869"));
+        Assert.Equal(expected, buffer.AsSpan(0, length).ToArray());
     }
 }
