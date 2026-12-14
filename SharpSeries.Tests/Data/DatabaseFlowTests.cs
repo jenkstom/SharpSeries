@@ -545,7 +545,7 @@ public class DatabaseFlowTests
         cmd.CommandText = "SELECT N FROM T";
         using var reader = cmd.ExecuteReader();
 
-        var schema = reader.GetSchemaTable();
+        var schema = reader.GetSchemaTable()!;
         var row = Assert.Single(schema.Rows.Cast<DataRow>());
         Assert.Equal("N", row["ColumnName"]);
         Assert.Equal(0, row["ColumnOrdinal"]);

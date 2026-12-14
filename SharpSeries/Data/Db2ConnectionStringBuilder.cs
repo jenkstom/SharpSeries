@@ -34,19 +34,20 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
     }
 
     /// <summary>
-    /// Gets or sets the database port.
-    /// Note: The Host Server mapper dynamically assigns ports, so this property acts 
-    /// as a fallback override for DRDA port 446, though port 8471 is typical for QZDASOINIT.
+    /// The host server port to connect to directly: the database server (as-database,
+    /// usually 8471) for <c>Db2Connection</c>, the data queue server for
+    /// <c>DataQueueConnection</c>. 0 (the default) asks the IBM i Server Mapper on port 449.
     /// </summary>
     public int Port 
     { 
-        get => TryGetValue("Port", out var v) && int.TryParse(v?.ToString(), out var p) ? p : 446; 
+        get => TryGetValue("Port", out var v) && int.TryParse(v?.ToString(), out var p) && p > 0 ? p : 0; 
         set => this["Port"] = value; 
     }
 
     /// <summary>
-    /// Gets or sets the name of the database or library to switch to.
-    /// Note: Not strictly mapped to DRDA library list structures at runtime yet.
+    /// The relational database (RDB) to connect to, at most 18 characters: the name of an
+    /// independent ASP's database, or empty (the default) for the system database. The
+    /// server refuses names it does not know.
     /// </summary>
     public string Database 
     { 
@@ -74,13 +75,45 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
     }
 
     /// <summary>
-    /// Represents the native naming convention utilized by Db2.
-    /// Supported values are "SQL" (Schema.Table) or "System" (Library/File).
+    /// The naming convention: "SQL" (the default; SCHEMA.TABLE) or "System" (LIBRARY/FILE,
+    /// with unqualified names resolved through the job's library list).
     /// </summary>
     public string Naming 
     { 
         get => TryGetValue("Naming", out var v) ? v?.ToString() ?? "SQL" : "SQL"; 
         set => this["Naming"] = value; 
+    }
+
+    /// <summary>
+    /// The schema (library) for unqualified names. Empty (the default) leaves the server's
+    /// default: the user profile's name with SQL naming, the library list with system
+    /// naming. Upper-cased unless written in double quotes, which the connection string
+    /// needs wrapped in single quotes: <c>Default Schema=MyLib</c>.
+    /// </summary>
+    public string DefaultSchema
+    {
+        get => TryGetValue("Default Schema", out var v) ? v?.ToString() ?? "" : "";
+        set => this["Default Schema"] = value;
+    }
+
+    /// <summary>The session settings these keys ask for; throws for an unknown Naming value.</summary>
+    internal SharpSeries.HostServer.ConnectOptions ConnectOptions
+    {
+        get
+        {
+            bool system = Naming.Trim().ToUpperInvariant() switch
+            {
+                "SQL" or "" => false,
+                "SYSTEM" => true,
+                _ => throw new ArgumentException($"Naming must be SQL or System, not '{Naming}'."),
+            };
+            string schema = DefaultSchema.Trim();
+            schema = schema.Length >= 2 && schema[0] == '"' && schema[^1] == '"'
+                ? schema[1..^1].Replace("\"\"", "\"")
+                : schema.ToUpperInvariant();
+            string database = Database.Trim();
+            return new(system, schema.Length > 0 ? schema : null, database.Length > 0 ? database : null);
+        }
     }
 
     /// <summary>
@@ -95,8 +128,8 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
     }
 
     /// <summary>
-    /// Gets or sets a boolean dictating whether the connection inherently rejects modification commands (INSERT/UPDATE/DELETE).
-    /// Prevents Db2Command.ExecuteNonQuery from firing when set.
+    /// Whether the connection only runs queries: ExecuteNonQuery is refused, and readers
+    /// accept only a single SELECT, VALUES or WITH query that does not change data.
     /// </summary>
     public bool ReadOnly
     {

@@ -130,22 +130,23 @@ public class DatabaseRequestGoldenTests
     [Fact]
     public void ConnectSetsIsoDatesSuperExtendedFormatsAndClientSupport()
     {
-        byte[] buffer = new byte[HostServerConnectionManager.ConnectAttributesPacketLength];
-        HostServerConnectionManager.WriteConnectAttributes(buffer);
+        byte[] buffer = HostServerConnectionManager.WriteConnectAttributes(ConnectOptions.Default);
+        Assert.Equal(HostServerConnectionManager.ConnectAttributesPacketLength, buffer.Length);
 
         byte[] expected = Concat(
-            new byte[] { 0x00, 0x00, 0x00, 0x49 },   // total length 73
+            new byte[] { 0x00, 0x00, 0x00, 0x51 },   // total length 81
             new byte[] { 0x00, 0x00, 0xE0, 0x04 },   // header ID, server ID: database
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
             new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
             new byte[] { 0x00, 0x14, 0x1F, 0x80 },   // template length 20, ReqRep ID: set SQL attributes
             new byte[] { 0x81, 0x00, 0x00, 0x00 },   // ORS: return data, server attributes
             new byte[12],                            // reserved, handles: connection level
-            new byte[] { 0x00, 0x00, 0x00, 0x04 },   // descriptor handle, parameter count 4
+            new byte[] { 0x00, 0x00, 0x00, 0x05 },   // descriptor handle, parameter count 5
             new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x07, 0x00, 0x05 },  // date format: ISO
             new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x09, 0x00, 0x02 },  // time format: ISO
             new byte[] { 0x00, 0x00, 0x00, 0x07, 0x38, 0x21, 0xF2 },        // super extended data formats
-            new byte[] { 0x00, 0x00, 0x00, 0x0A, 0x38, 0x25, 0xF6, 0x00, 0x00, 0x00 }); // client support information
+            new byte[] { 0x00, 0x00, 0x00, 0x0A, 0x38, 0x25, 0xF6, 0x00, 0x00, 0x00 }, // client support information
+            new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x0C, 0x00, 0x00 }); // naming: SQL
 
         Assert.Equal(expected, buffer);
     }
@@ -219,5 +220,33 @@ public class DatabaseRequestGoldenTests
             new byte[] { 0x00, 0x00, 0x00, 0x24, 0x38, 0x26, 0x00, 0x25, 0x00, 0x1A }, // LL 36, job identifier, CCSID 37, length 26
             SharpSeries.Encoding.CcsidConverter.GetBytes(37, "QZDASOINITQUSER     046869"));
         Assert.Equal(expected, buffer.AsSpan(0, length).ToArray());
+    }
+
+    [Fact]
+    public void ConnectSendsSystemNamingDefaultSchemaAndDatabase()
+    {
+        byte[] packet = HostServerConnectionManager.WriteConnectAttributes(new ConnectOptions(SystemNaming: true, DefaultSchema: "MYLIB", DatabaseName: "iasp1"));
+
+        Assert.Equal(packet.Length, BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(0, 4)));
+        Assert.Equal(7, BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(38, 2)));
+        Assert.Equal(new ushort[] { 0x3807, 0x3809, 0x3821, 0x3825, 0x380C, 0x380F, 0x3826 }, CodePoints(packet, packet.Length));
+        Assert.Equal(new byte[] { 0x00, 0x01 }, packet.AsSpan(79, 2).ToArray()); // naming: system
+
+        byte[] schema = Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x0F, 0x38, 0x0F, 0x00, 0x25, 0x00, 0x05 }, // LL 15, CCSID 37, length 5
+            SharpSeries.Encoding.CcsidConverter.GetBytes(37, "MYLIB"));
+        Assert.Equal(schema, packet.AsSpan(81, schema.Length).ToArray());
+
+        byte[] rdb = Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x1A, 0x38, 0x26, 0x00, 0x25 },             // LL 26, CCSID 37
+            SharpSeries.Encoding.CcsidConverter.GetBytes(37, "IASP1".PadRight(18)));
+        Assert.Equal(rdb, packet.AsSpan(81 + schema.Length).ToArray());
+    }
+
+    [Fact]
+    public void DatabaseNamesLongerThan18CharactersAreRefused()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            HostServerConnectionManager.WriteConnectAttributes(new ConnectOptions(DatabaseName: new string('X', 19))));
     }
 }

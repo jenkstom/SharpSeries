@@ -16,7 +16,7 @@ namespace SharpSeries.HostServer
 {
     /// <summary>
     /// A static helper class containing the low-level byte manipulation routines necessary 
-    /// for speaking the DRDA protocol directly to an IBM i Database Host Server.
+    /// for speaking the host server protocol directly to an IBM i Database Host Server.
     /// This abstracts away the heavy lifting of framing packets and parsing raw hex replies.
     /// </summary>
     public static class QueryExecutor

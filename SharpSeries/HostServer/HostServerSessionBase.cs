@@ -89,6 +89,12 @@ public abstract class HostServerSessionBase
     protected abstract int FallbackPort { get; }
 
     /// <summary>
+    /// Port of the host server to connect to directly; 0 (the default) asks the Server
+    /// Mapper. Set before connecting.
+    /// </summary>
+    public int Port { get; set; }
+
+    /// <summary>
     /// Builds the Server Mapper request for a service: the plain ASCII service name.
     /// The mapper replies with '+' (0x2B) followed by the 4-byte big-endian port number.
     /// See JTOpen AS400PortMapDS / JTOpenLite PortMapper.
@@ -105,11 +111,13 @@ public abstract class HostServerSessionBase
     {
         Db2Logger.Trace($"[{GetType().Name}] Beginning IBM i Host Server connection sequence to {host} for service '{ServiceName}'...");
 
-        // 1. Port Mapper Enquiry
-        // IBM i uses a server mapper running on port 449 to dynamically assign ports to services.
-        int port = await ResolveServicePortAsync(host, ServiceName, FallbackPort, cancellationToken).ConfigureAwait(false);
+        // 1. Port: the one given, or ask the Server Mapper (port 449), which knows where
+        // each host server listens.
+        int port = Port > 0
+            ? Port
+            : await ResolveServicePortAsync(host, ServiceName, FallbackPort, cancellationToken).ConfigureAwait(false);
 
-        Db2Logger.Info($"[{GetType().Name}] Server Mapper returned {ServiceName} port: {port}");
+        Db2Logger.Info($"[{GetType().Name}] Connecting to {ServiceName} on port {port}{(Port > 0 ? " (from the connection string)" : "")}");
 
         // 2. Physical TCP Connection
         _stream = new HostServerStream();

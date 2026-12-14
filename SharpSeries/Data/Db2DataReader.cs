@@ -8,7 +8,7 @@ namespace SharpSeries.Data;
 
 /// <summary>
 /// Provides a way of reading a forward-only stream of rows from an IBM i Db2 database.
-/// This class parses the raw network data returned by the DRDA protocol into .NET types.
+/// This class parses the raw network data returned by the database host server into .NET types.
 /// </summary>
 public class Db2DataReader : DbDataReader
 {
@@ -109,7 +109,7 @@ public class Db2DataReader : DbDataReader
 
     /// <summary>
     /// Closes the <see cref="Db2DataReader"/> object.
-    /// This also attempts to close the server-side cursor over the DRDA network link.
+    /// This also attempts to close the server-side cursor on the server.
     /// Outside a transaction it then commits, releasing the read locks; inside a
     /// transaction it leaves the unit of work alone.
     /// </summary>
@@ -193,7 +193,7 @@ public class Db2DataReader : DbDataReader
     /// <summary>
     /// Gets the value of the specified column in its native format.
     /// This method is the core parsing engine that reads raw bytes from the network response 
-    /// and converts them into appropriate .NET data types based on the column's DRDA type code.
+    /// and converts them into appropriate .NET data types based on the column's SQL type code.
     /// </summary>
     /// <param name="ordinal">The zero-based column ordinal.</param>
     /// <returns>The value of the specified column as a .NET object.</returns>

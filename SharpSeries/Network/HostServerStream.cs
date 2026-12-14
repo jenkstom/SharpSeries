@@ -1,5 +1,4 @@
 using System.Net.Sockets;
-using System.Net.Security;
 using SharpSeries.Logging;
 using System.Buffers.Binary;
 
@@ -31,14 +30,6 @@ public class HostServerStream : IDisposable
         {
             Db2Logger.Trace($"[{nameof(HostServerStream)}] Physical TCP connection established to {_client.Client.RemoteEndPoint}");
         }
-    }
-
-    public async Task UpgradeToTlsAsync(string targetHost, CancellationToken cancellationToken = default)
-    {
-        Db2Logger.Trace($"[{nameof(HostServerStream)}] Upgrading connection to TLS/SSL for target: {targetHost}");
-        var sslStream = new SslStream(_stream, false);
-        await sslStream.AuthenticateAsClientAsync(targetHost).ConfigureAwait(false);
-        _stream = sslStream;
     }
 
     /// <summary>

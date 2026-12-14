@@ -208,6 +208,16 @@ public class DataFormatParserTests
     }
 
     [Fact]
+    public void ServerReleaseAndDatabaseAreReadFromTheServerAttributes()
+    {
+        var attributes = HostServerConnectionManager.ParseServerAttributes(Convert.FromHexString(ServerAttributesReply));
+        Assert.NotNull(attributes);
+        Assert.Equal("V7R5M0", attributes!.Release);
+        Assert.StartsWith("V7R5M0", attributes.FunctionalLevel);
+        Assert.Matches("^[A-Z0-9]{1,18}$", attributes.RelationalDatabaseName);
+    }
+
+    [Fact]
     public void ReplyWithoutServerAttributesHasNoJobIdentifier()
     {
         Assert.Null(HostServerConnectionManager.ParseServerJobIdentifier(Convert.FromHexString(OriginalFormatReply)));

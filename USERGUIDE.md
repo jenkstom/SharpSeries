@@ -1,6 +1,6 @@
 # User Guide: SharpSeries — C# ADO.NET Provider for IBM i Db2
 
-Welcome to the **SharpSeries** driver user guide. This library is a high-performance ADO.NET data provider built specifically for IBM DB2 on iSeries (AS/400, System i). It implements the DRDA wire protocol directly in pure, managed C# without requiring any proprietary IBM binaries or client access licenses.
+Welcome to the **SharpSeries** driver user guide. This library is a high-performance ADO.NET data provider built specifically for IBM DB2 on iSeries (AS/400, System i). It speaks the IBM i database host server protocol (the one JTOpen uses; not DRDA) directly in pure, managed C# without requiring any proprietary IBM binaries or client access licenses.
 
 ## Table of Contents
 1. [Installation](#installation)
@@ -36,8 +36,9 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | **Server** | The hostname or IP address of the IBM i system | (required) |
-| **Port** | Not used for connection. The driver always queries the IBM i Server Mapper (port 449) to discover the database host server port (typically 8471). | `446` (unused) |
-| **Database** | The RDB name (e.g., the system name) | (empty) |
+| **Port** | Host server port to connect to directly (the database server is usually 8471). When empty, the driver asks the IBM i Server Mapper on port 449, which is the usual choice. | (empty) |
+| **Database** | Relational database (RDB) name, such as an independent ASP's database. Empty uses the system database. A name the server does not know fails Open. `Db2Connection.Database` reports the RDB actually in use. | (empty) |
+| **Default Schema** | Schema for unqualified names. Empty leaves the server default: the user profile's name with SQL naming, the library list with system naming. Upper-cased unless delimited, which the connection string needs in single quotes: `Default Schema='"MyLib"'`. | (empty) |
 | **User ID** | Your IBM i user profile | (required) |
 | **Password** | Your IBM i password | (required) |
 | **Naming** | Naming convention: `SQL` (schema.table) or `System` (library/file) | `SQL` |
@@ -347,7 +348,20 @@ Console.WriteLine($"{attrs.QueueType}, max entry {attrs.MaxEntryLength} bytes");
 IBM i supports two naming conventions for qualifying objects:
 
 - **SQL Naming** (`Naming=SQL`): Uses a period separator — `SELECT * FROM SCHEMA.TABLE`
-- **System Naming** (`Naming=System`): Uses a slash separator — `SELECT * FROM LIBRARY/FILE`
+- **System Naming** (`Naming=System`): Uses a slash separator — `SELECT * FROM LIBRARY/FILE`.
+  Unqualified names are resolved through the job's library list.
+
+With SQL naming, unqualified names resolve to the schema named after your user profile,
+unless you set **Default Schema**. Statements such as `SET SCHEMA` change the session, and a
+pooled session keeps that change for the next user of the same connection string. Prefer
+Default Schema, or set the schema back before closing.
+
+### Server Information
+
+`connection.ServerVersion` is the release the server reports when the connection opens,
+such as `V7R5M0`. `connection.Database` is the relational database name in use.
+`ChangeDatabase` throws `NotSupportedException`: an IBM i session cannot switch databases,
+so open a connection with **Database** set instead.
 
 ### EBCDIC Encoding (CCSID)
 

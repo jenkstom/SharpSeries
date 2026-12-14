@@ -23,7 +23,7 @@ public class Db2Connection : DbConnection
     private bool _readOnly;
 
     /// <summary>
-    /// The underlying manager handling the physical network connection and DRDA protocol
+    /// The underlying manager handling the physical network connection and host server protocol
     /// communication with the IBM i Host Server. This is internal so the provider's
     /// components (like DbCommand) can use it, but it remains hidden from end-users.
     /// </summary>
@@ -40,9 +40,10 @@ public class Db2Connection : DbConnection
     }
 
     /// <summary>
-    /// Gets the name of the current database or the database to be used after a connection is opened.
+    /// The relational database (RDB) name: the one the server reports while open, otherwise
+    /// the connection string's Database (empty for the system database).
     /// </summary>
-    public override string Database => _connectionStringBuilder.Database;
+    public override string Database => HostServerManager?.ServerAttributes?.RelationalDatabaseName ?? _connectionStringBuilder.Database;
 
     /// <summary>
     /// Gets the name of the database server to which to connect.
@@ -50,10 +51,12 @@ public class Db2Connection : DbConnection
     public override string DataSource => _connectionStringBuilder.Server;
 
     /// <summary>
-    /// Gets the version of the IBM i Db2 instance. 
-    /// Note: Currently hardcoded to V7R4M0 as a placeholder/default.
+    /// The IBM i release the server reported at connect, such as "V7R5M0".
     /// </summary>
-    public override string ServerVersion => "V7R4M0";
+    /// <exception cref="InvalidOperationException">The connection is not open.</exception>
+    public override string ServerVersion => HostServerManager is { } manager
+        ? manager.ServerAttributes?.Release ?? ""
+        : throw new InvalidOperationException("ServerVersion requires an open connection.");
 
     /// <summary>
     /// Gets the current state of the connection.
@@ -104,14 +107,14 @@ public class Db2Connection : DbConnection
     }
 
     /// <summary>
-    /// Changes the current database for an open connection.
-    /// Currently just updates the builder state.
+    /// Not supported: a session is tied to its relational database for its whole life.
+    /// Set Database in the connection string to pick one, and Default Schema (or run
+    /// SET SCHEMA) to change where unqualified names resolve.
     /// </summary>
-    /// <param name="databaseName">The name of the database to use.</param>
+    /// <exception cref="NotSupportedException">Always.</exception>
     public override void ChangeDatabase(string databaseName)
-    {
-        _connectionStringBuilder.Database = databaseName;
-    }
+        => throw new NotSupportedException(
+            "IBM i cannot switch the relational database of an open connection. Open a connection with Database set in the connection string instead, or use Default Schema / SET SCHEMA to change the default schema.");
 
     /// <summary>
     /// Closes the connection. With pooling on, the session goes back to the
@@ -196,6 +199,7 @@ public class Db2Connection : DbConnection
             return;
 
         var b = _connectionStringBuilder;
+        var options = b.ConnectOptions; // validates Naming before connecting
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         if (b.ConnectionTimeout > 0)
             timeout.CancelAfter(TimeSpan.FromSeconds(b.ConnectionTimeout));
@@ -204,8 +208,8 @@ public class Db2Connection : DbConnection
         {
             HostServerManager = b.Pooling
                 ? await SharpSeries.Pool.ConnectionPool.GetConnectionAsync(
-                    ConnectionString, b.Server, b.Port, b.UserID, b.Password, timeout.Token, b.PoolOptions).ConfigureAwait(false)
-                : await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token).ConfigureAwait(false);
+                    ConnectionString, b.Server, b.Port, b.UserID, b.Password, timeout.Token, b.PoolOptions, options).ConfigureAwait(false)
+                : await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token, options).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

@@ -31,7 +31,7 @@ public sealed class Db2Parameter : DbParameter
 
     /// <summary>
     /// Gets or sets a value indicating whether the parameter is input-only, output-only, bidirectional, or a return value.
-    /// Note: Output parameters via DRDA stored procedures are not supported in the current implementation.
+    /// Note: Output parameters of stored procedures are not supported in the current implementation.
     /// </summary>
     public override ParameterDirection Direction { get => _direction; set => _direction = value; }
 

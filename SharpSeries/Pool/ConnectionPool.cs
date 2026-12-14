@@ -5,7 +5,7 @@ namespace SharpSeries.Pool;
 
 /// <summary>
 /// A thread-safe, static connection pooling manager for SQL database sessions.
-/// Because establishing a new physical TCP connection and completing the DRDA cryptographic
+/// Because establishing a new physical TCP connection and completing the host server sign-on
 /// handshake with an IBM i Host Server is expensive mathematically and chronologically,
 /// this pool retains physical connections even after the ADO.NET <see cref="Data.Db2Connection"/> is closed.
 /// Future database requests using the identical connection string will reuse an idle connection from this pool.
@@ -18,20 +18,20 @@ public static class ConnectionPool
     /// </summary>
     /// <param name="connectionString">The full connection string. Used as the unique pooling cache key.</param>
     /// <param name="host">The Host name or IP address of the IBM i system.</param>
-    /// <param name="port">The physical port (ignored for now as the mapper handles it).</param>
+    /// <param name="port">The database host server port, or 0 to ask the Server Mapper.</param>
     /// <param name="user">The user profile.</param>
     /// <param name="password">The password.</param>
     /// <param name="cancellationToken">A token to abort connection attempts if taking too long.</param>
-    /// <returns>A connected and authenticated <see cref="HostServerConnectionManager"/> ready for DRDA commands.</returns>
+    /// <returns>A connected and authenticated <see cref="HostServerConnectionManager"/> ready for SQL requests.</returns>
     public static async Task<HostServerConnectionManager> GetConnectionAsync(
         string connectionString, string host, int port, string user, string password, CancellationToken cancellationToken,
-        PoolOptions? options = null)
+        PoolOptions? options = null, ConnectOptions? connectOptions = null)
     {
         Db2Logger.Trace($"[{nameof(ConnectionPool)}] Requesting connection to {host}");
 
         return await HostServerConnectionPool<HostServerConnectionManager>.GetConnectionAsync(
             connectionString,
-            ct => CreateAsync(host, port, user, password, ct),
+            ct => CreateAsync(host, port, user, password, ct, connectOptions),
             cancellationToken,
             options).ConfigureAwait(false);
     }
@@ -39,9 +39,10 @@ public static class ConnectionPool
     /// <summary>
     /// Signs on a new, unpooled session. If sign-on fails the socket is closed.
     /// </summary>
-    public static async Task<HostServerConnectionManager> CreateAsync(string host, int port, string user, string password, CancellationToken cancellationToken)
+    public static async Task<HostServerConnectionManager> CreateAsync(string host, int port, string user, string password, CancellationToken cancellationToken,
+        ConnectOptions? connectOptions = null)
     {
-        var newConnection = new HostServerConnectionManager();
+        var newConnection = new HostServerConnectionManager { Options = connectOptions ?? ConnectOptions.Default };
         try
         {
             await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, cancellationToken).ConfigureAwait(false);

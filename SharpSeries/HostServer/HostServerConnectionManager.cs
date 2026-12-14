@@ -16,7 +16,7 @@ namespace SharpSeries.HostServer;
 /// Manages the low-level SQL conversation with the IBM i Database Host Server (QZDASOINIT).
 /// Connection establishment, the Server Mapper lookup, and the cryptographic sign-on
 /// sequence are handled by <see cref="HostServerSessionBase"/>; this class layers the
-/// DRDA-style SQL requests (statements, cursors, transactions) on top.
+/// the database server's SQL requests (statements, cursors, transactions) on top.
 /// </summary>
 /// <remarks>
 /// Outside a transaction every statement is committed as soon as it succeeds (auto-commit).
@@ -64,14 +64,17 @@ public class HostServerConnectionManager : HostServerSessionBase
     public bool InTransaction { get; private set; }
 
     /// <summary>
-    /// Executes the full IBM i Host Server connection and authentication sequence.
-    /// Involves consulting the Port Mapper, establishing a socket, exchanging seeds,
-    /// hashing passwords, and verifying credentials.
-    /// The <paramref name="port"/> parameter is retained for API compatibility; the
-    /// Server Mapper decides the actual port.
+    /// Signs on to the database host server on <paramref name="port"/>, or on the port
+    /// the Server Mapper names when it is 0.
     /// </summary>
     public Task ConnectAndAuthenticateAsync(string host, int port, string user, string password, CancellationToken cancellationToken = default)
-        => ConnectAndAuthenticateAsync(host, user, password, cancellationToken);
+    {
+        Port = port;
+        return ConnectAndAuthenticateAsync(host, user, password, cancellationToken);
+    }
+
+    /// <summary>Session settings sent at connect (naming, default schema, database). Set before connecting.</summary>
+    public ConnectOptions Options { get; set; } = ConnectOptions.Default;
 
     /// <summary>
     /// Signs on, then sets the connection attributes (see <see cref="WriteConnectAttributes"/>):
@@ -82,42 +85,61 @@ public class HostServerConnectionManager : HostServerSessionBase
     {
         await base.ConnectAndAuthenticateAsync(host, user, password, cancellationToken).ConfigureAwait(false);
 
-        byte[] packet = new byte[ConnectAttributesPacketLength];
-        WriteConnectAttributes(packet);
+        byte[] packet = WriteConnectAttributes(Options);
         await SendPacketAsync(packet, cancellationToken).ConfigureAwait(false);
         var reply = await ReceiveReplyAsync(0x2800, cancellationToken).ConfigureAwait(false);
         var (errorClass, rc) = ReadReturnCode(reply);
         if (errorClass != 0 && rc < 0)
             throw new InvalidOperationException($"Setting the connection attributes failed. Return code class: {errorClass}, return code: {rc}");
 
-        ServerJobIdentifier = ParseServerJobIdentifier(reply);
+        ServerAttributes = ParseServerAttributes(reply);
+
+        // The server answers an unknown database name by staying on the system database.
+        if (Options.DatabaseName is { Length: > 0 } wanted && ServerAttributes is { } attributes
+            && !string.Equals(attributes.RelationalDatabaseName, wanted.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"The server has no relational database named '{wanted}' (it connected to '{attributes.RelationalDatabaseName}'). Check Database in the connection string; WRKRDBDIRE lists the names.");
+        }
     }
+
+    /// <summary>What the server reported about itself at connect; null if it reported nothing.</summary>
+    public ServerAttributes? ServerAttributes { get; private set; }
 
     /// <summary>
     /// The server job running this session's SQL, as the 26-character qualified job name
     /// (name, user, number, each blank padded). Null if the server did not report it.
     /// Used to cancel a running statement from a second connection.
     /// </summary>
-    public string? ServerJobIdentifier { get; private set; }
+    public string? ServerJobIdentifier => ServerAttributes?.JobIdentifier;
 
     /// <summary>
-    /// Reads the server job identifier from the server attributes (0x3804) of a reply,
-    /// at offset 88 of the attributes (JTOpen DBReplyServerAttributes).
-    /// Verified live: "QZDASOINITQUSER     nnnnnn".
+    /// Reads the server attributes (0x3804) of a reply, with the layout of JTOpen's
+    /// DBReplyServerAttributes. The attributes start after LL (4), CP (2) and a CCSID (2).
+    /// Verified live: functional level "V7R5M0...", job "QZDASOINITQUSER     nnnnnn".
     /// </summary>
-    public static string? ParseServerJobIdentifier(byte[] reply)
+    public static ServerAttributes? ParseServerAttributes(byte[] reply)
     {
         for (int offset = 40; offset + 6 <= reply.Length;)
         {
             int ll = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(offset, 4));
             if (ll < 6 || ll > reply.Length - offset) return null;
-            // The attributes start after LL (4), CP (2) and a CCSID (2).
             if (BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(offset + 4, 2)) == 0x3804 && ll >= 8 + 88 + 26)
-                return CcsidConverter.GetString(37, reply.AsSpan(offset + 8 + 88, 26));
+            {
+                int a = offset + 8;
+                string Text(int start, int length) => CcsidConverter.GetString(37, reply.AsSpan(a + start, length));
+                return new ServerAttributes(
+                    FunctionalLevel: Text(50, 10).Trim(),
+                    RelationalDatabaseName: Text(60, 18).Trim(),
+                    JobIdentifier: Text(88, 26));
+            }
             offset += ll;
         }
         return null;
     }
+
+    /// <summary>Reads only the server job identifier from a reply's server attributes.</summary>
+    public static string? ParseServerJobIdentifier(byte[] reply) => ParseServerAttributes(reply)?.JobIdentifier;
 
     /// <summary>Function ID of the Cancel request (JTOpen DBSQLRequestDS.FUNCTIONID_CANCEL).</summary>
     public const ushort CancelRequestId = 0x1818;
@@ -158,8 +180,8 @@ public class HostServerConnectionManager : HostServerSessionBase
             throw new InvalidOperationException($"Cancel failed. Return code class: {errorClass}, return code: {rc}");
     }
 
-    /// <summary>Total length of the Set SQL Attributes request sent at connect.</summary>
-    public const int ConnectAttributesPacketLength = 40 + 8 + 8 + 7 + 10;
+    /// <summary>Length of the Set SQL Attributes request sent at connect with default options.</summary>
+    public const int ConnectAttributesPacketLength = 40 + 8 + 8 + 7 + 10 + 8;
 
     /// <summary>Use super extended data formats (0x3821 = 0xF2), as JTOpen does from V5R4.</summary>
     public const byte SuperExtendedFormats = 0xF2;
@@ -181,15 +203,25 @@ public class HostServerConnectionManager : HostServerSessionBase
     /// a DECFLOAT column are misread (verified on V7R5).</item>
     /// <item>Client support information (0x3825). Without it the server refuses queries
     /// returning BOOLEAN (SQL0101) or sends BOOLEAN as CHAR.</item>
+    /// <item>Naming convention (0x380C): 0 = SQL, 1 = system.</item>
+    /// <item>When set, the default schema (0x380F) and the relational database name
+    /// (0x3826, 18 characters), as JTOpen sends its "libraries" and "database name".</item>
     /// </list>
     /// </summary>
-    public static void WriteConnectAttributes(Memory<byte> buffer)
+    public static byte[] WriteConnectAttributes(ConnectOptions options)
     {
-        WriteHostServerEnvelope(buffer, DatabaseServerId, ConnectAttributesPacketLength, templateLength: 20, SetAttributesRequestId, correlation: 1);
-        var span = buffer.Span;
+        byte[]? schema = options.DefaultSchema is { Length: > 0 } s ? CcsidConverter.GetBytes(37, s) : null;
+        byte[]? rdb = options.DatabaseName is { Length: > 0 } d ? CcsidConverter.GetBytes(37, d.ToUpperInvariant().PadRight(18)) : null;
+        if (rdb != null && rdb.Length != 18)
+            throw new ArgumentException($"Database (RDB) names are at most 18 characters: '{options.DatabaseName}'.");
+
+        int length = ConnectAttributesPacketLength + (schema == null ? 0 : 10 + schema.Length) + (rdb == null ? 0 : 26);
+        byte[] buffer = new byte[length];
+        WriteHostServerEnvelope(buffer, DatabaseServerId, (uint)length, templateLength: 20, SetAttributesRequestId, correlation: 1);
+        var span = buffer.AsSpan();
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice(20, 4), 0x81000000); // ORS: RETURN_DATA | SERVER_ATTRIBUTES
         span.Slice(24, 16).Clear();                                            // handles 0: connection level
-        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(38, 2), 4);           // parameter count
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(38, 2), (ushort)(5 + (schema == null ? 0 : 1) + (rdb == null ? 0 : 1)));
 
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice(40, 4), 8);
         BinaryPrimitives.WriteUInt16BigEndian(span.Slice(44, 2), 0x3807);
@@ -206,6 +238,31 @@ public class HostServerConnectionManager : HostServerSessionBase
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice(63, 4), 10);
         BinaryPrimitives.WriteUInt16BigEndian(span.Slice(67, 2), 0x3825);
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice(69, 4), ClientSupportInformation);
+
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(73, 4), 8);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(77, 2), 0x380C);
+        BinaryPrimitives.WriteInt16BigEndian(span.Slice(79, 2), (short)(options.SystemNaming ? 1 : 0));
+
+        int offset = 81;
+        if (schema != null)
+        {
+            // Variable-length string: CCSID, length, text.
+            BinaryPrimitives.WriteUInt32BigEndian(span.Slice(offset, 4), (uint)(10 + schema.Length));
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 4, 2), 0x380F);
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 6, 2), 37);
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 8, 2), (ushort)schema.Length);
+            schema.CopyTo(span.Slice(offset + 10));
+            offset += 10 + schema.Length;
+        }
+        if (rdb != null)
+        {
+            // Fixed-length string: CCSID, then the name padded to 18.
+            BinaryPrimitives.WriteUInt32BigEndian(span.Slice(offset, 4), 26);
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 4, 2), 0x3826);
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 6, 2), 37);
+            rdb.CopyTo(span.Slice(offset + 8));
+        }
+        return buffer;
     }
 
     /// <summary>

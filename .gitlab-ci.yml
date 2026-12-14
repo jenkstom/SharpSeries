@@ -1,9 +1,23 @@
-stages:          # List of stages for jobs, and their order of execution
-  - build-deploy
+# Every push builds and runs the unit tests (they need no IBM i system).
+# Pushing a tag such as v0.2.0 also packs that version and publishes it to this
+# project's GitLab package registry. Untagged pushes never publish, so versions
+# cannot collide.
 
-build:
-  stage: build-deploy
+stages:
+  - test
+  - publish
+
+test:
+  stage: test
   script:
     - dotnet build -c Release
-    - dotnet pack -c Release
-    - dotnet nuget push "SharpSeries/bin/Release/*.nupkg" --source "https://gitlab.hml.bz/api/v4/projects/$CI_PROJECT_ID/packages/nuget/index.json" --api-key $CI_JOB_TOKEN
+    - dotnet test -c Release --no-build
+
+publish:
+  stage: publish
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+.*$/'
+  script:
+    - VERSION="${CI_COMMIT_TAG#v}"
+    - dotnet pack SharpSeries/SharpSeries.csproj -c Release -p:Version="$VERSION" -o artifacts
+    - dotnet nuget push "artifacts/*.nupkg" --source "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/nuget/index.json" --api-key "$CI_JOB_TOKEN"

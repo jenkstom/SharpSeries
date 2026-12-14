@@ -1,19 +1,18 @@
 # SharpSeries
 
 [![Build & Test](https://github.com/jenkstom/SharpSeries/actions/workflows/ci.yml/badge.svg)](https://github.com/jenkstom/SharpSeries/actions/workflows/ci.yml)
-[![Publish to NuGet](https://github.com/jenkstom/SharpSeries/actions/workflows/publish.yml/badge.svg)](https://github.com/jenkstom/SharpSeries/actions/workflows/publish.yml)
 [![NuGet](https://img.shields.io/nuget/v/SharpSeries?label=NuGet)](https://www.nuget.org/packages/SharpSeries)
 [![License: IPL-1.0](https://img.shields.io/badge/License-IPL--1.0-blue.svg)](LICENSE)
 
 **A pure C# ADO.NET data provider and data queue client for IBM i (AS/400, System i).**
 
-SharpSeries implements the DRDA wire protocol directly in managed C# — no proprietary IBM client libraries, no native dependencies, no client access licenses required. It works on any platform .NET runs on. It also speaks the native Data Queue Host Server protocol, so you can read, write, and peek `*DTAQ` entries (FIFO, LIFO, and keyed queues) from the same package.
+SharpSeries speaks the IBM i database host server protocol (the one JTOpen and IBM i Access use, not DRDA) directly in managed C# — no proprietary IBM client libraries, no native dependencies, no client access licenses required. It works on any platform .NET runs on. It also speaks the native Data Queue Host Server protocol, so you can read, write, and peek `*DTAQ` entries (FIFO, LIFO, and keyed queues) from the same package.
 
 ## Features
 
 - **Pure managed C#** — no IBM client software or native dependencies
 - **Full ADO.NET implementation** — `DbConnection`, `DbCommand`, `DbDataReader`, `DbTransaction`, `DbParameter`
-- **DRDA wire protocol** — native implementation of the Distributed Relational Database Architecture protocol
+- **Host server protocol** — talks to the IBM i database host server (QZDASOINIT) directly, with sign-on, server-side cancel and the server mapper
 - **IBM i data queues** — write, read (destructive), and peek `*DTAQ` entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
 - **Connection pooling** — built-in connection pool for high-throughput workloads
 - **Transaction support** — explicit commit/rollback with automatic auto-commit for standalone statements
@@ -123,9 +122,11 @@ Queues must already exist on the system (create them with `CRTDTAQ`). A read wit
 | **Server**  | Hostname or IP of the IBM i system               | *(required)*     |
 | **User ID** | IBM i user profile                               | *(required)*     |
 | **Password**| IBM i password                                   | *(required)*     |
-| **Database**| RDB name (system name)                           | *(empty)*        |
+| **Port**    | Host server port; empty asks the server mapper   | *(empty)*        |
+| **Database**| RDB name, e.g. an independent ASP's database     | *(system RDB)*   |
 | **Naming**  | `SQL` (schema.table) or `System` (library/file)  | `SQL`            |
-| **CCSID**   | EBCDIC character set identifier                  | `37` (US English)|
+| **Default Schema** | Schema for unqualified names              | *(server default)* |
+| **CCSID**   | Data queue text encoding (SQL needs none)        | `37` (US English)|
 | **Read Only** | `true` to prevent write operations              | `false`          |
 
 ```text
