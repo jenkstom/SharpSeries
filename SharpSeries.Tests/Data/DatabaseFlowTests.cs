@@ -13,7 +13,12 @@ namespace SharpSeries.Tests.Data;
 public class DatabaseFlowTests
 {
     private const ushort CreateRpb = 0x1D00, PrepareExecute = 0x180D, Prepare = 0x1803,
-        OpenFetch = 0x180E, Fetch = 0x180B, CloseCursor = 0x180A, Commit = 0x1807, Rollback = 0x1808;
+        OpenFetch = 0x180E, Fetch = 0x180B, CloseCursor = 0x180A, Commit = 0x1807, Rollback = 0x1808,
+        DeleteRpb = 0x1D02;
+
+    // What BeginTransaction sends: close the previous unit of work, then SET TRANSACTION
+    // as the first statement of the new one, with no commit after it.
+    private static readonly ushort[] Begin = { Commit, CreateRpb, PrepareExecute, DeleteRpb };
 
     private static async Task<Db2Connection> OpenAsync(FakeDatabaseServer server)
     {
@@ -47,7 +52,7 @@ public class DatabaseFlowTests
 
         Assert.Equal(new[] { 1, 2, 3, 4, 5, 6 }, ReadAll(connection));
         Assert.Equal(
-            new ushort[] { CreateRpb, Prepare, OpenFetch, Fetch, Fetch, CloseCursor, Commit },
+            new ushort[] { CreateRpb, Prepare, OpenFetch, Fetch, Fetch, CloseCursor, DeleteRpb, Commit },
             server.RequestIds);
     }
 
@@ -126,7 +131,7 @@ public class DatabaseFlowTests
         cmd.CommandText = "INSERT INTO T VALUES (1)";
         cmd.ExecuteNonQuery();
 
-        Assert.Equal(new ushort[] { CreateRpb, PrepareExecute, Commit }, server.RequestIds);
+        Assert.Equal(new ushort[] { CreateRpb, PrepareExecute, DeleteRpb, Commit }, server.RequestIds);
     }
 
     [Fact]
@@ -147,20 +152,17 @@ public class DatabaseFlowTests
             tx.Rollback();
         }
 
-        Assert.Equal(new ushort[]
+        Assert.Equal(Begin.Concat(new ushort[]
         {
-            CreateRpb, PrepareExecute, Commit,   // SET TRANSACTION ISOLATION LEVEL CS (closes previous unit of work)
-            CreateRpb, PrepareExecute,           // INSERT, not committed
-            CreateRpb, PrepareExecute,           // UPDATE, not committed
-            Rollback,
-            CreateRpb, PrepareExecute, Commit,   // SET TRANSACTION ISOLATION LEVEL NONE
-        }, server.RequestIds);
+            CreateRpb, PrepareExecute, DeleteRpb,   // INSERT, not committed
+            CreateRpb, PrepareExecute, DeleteRpb,   // UPDATE, not committed
+            Rollback,                               // ends the unit of work and its isolation level
+        }), server.RequestIds);
         Assert.Equal(new[]
         {
             "SET TRANSACTION ISOLATION LEVEL CS",
             "INSERT INTO T VALUES (1)",
             "UPDATE T SET N = 2",
-            "SET TRANSACTION ISOLATION LEVEL NONE",
         }, server.ExecutedSql);
     }
 
@@ -180,11 +182,7 @@ public class DatabaseFlowTests
         tx.Commit();
 
         Assert.Equal("SET TRANSACTION ISOLATION LEVEL RR", server.ExecutedSql[0]);
-        var ids = server.RequestIds;
-        int insert = 4; // RPB, execute, commit (SET TRANSACTION), RPB, then the INSERT execute
-        Assert.Equal(PrepareExecute, ids[insert]);
-        Assert.Equal(Commit, ids[insert + 1]);
-        Assert.DoesNotContain(Rollback, ids);
+        Assert.Equal(Begin.Concat(new ushort[] { CreateRpb, PrepareExecute, DeleteRpb, Commit }), server.RequestIds);
     }
 
     [Fact]
@@ -200,7 +198,7 @@ public class DatabaseFlowTests
         Assert.Throws<InvalidOperationException>(() => cmd.ExecuteNonQuery());
 
         // No automatic rollback or commit: earlier work in the transaction is still pending.
-        Assert.Equal(new ushort[] { CreateRpb, PrepareExecute, Commit, CreateRpb, PrepareExecute }, server.RequestIds);
+        Assert.Equal(Begin.Concat(new ushort[] { CreateRpb, PrepareExecute, DeleteRpb }), server.RequestIds);
     }
 
     [Fact]
@@ -217,8 +215,8 @@ public class DatabaseFlowTests
             cmd.ExecuteNonQuery();
         }
 
-        Assert.Contains(Rollback, server.RequestIds);
-        Assert.Equal("SET TRANSACTION ISOLATION LEVEL NONE", server.ExecutedSql[^1]);
+        Assert.Equal(Rollback, server.RequestIds[^1]);
+        Assert.DoesNotContain(Commit, server.RequestIds.Skip(Begin.Length));
     }
 
     [Fact]
@@ -244,8 +242,21 @@ public class DatabaseFlowTests
 
         Assert.Equal(new[] { 1 }, ReadAll(connection));
 
-        var afterBegin = server.RequestIds.Skip(3).ToList();
-        Assert.Equal(new ushort[] { CreateRpb, Prepare, OpenFetch, CloseCursor }, afterBegin);
+        var afterBegin = server.RequestIds.Skip(Begin.Length).ToList();
+        Assert.Equal(new ushort[] { CreateRpb, Prepare, OpenFetch, CloseCursor, DeleteRpb }, afterBegin);
+    }
+
+    [Fact]
+    public async Task FailedQueryReleasesItsRpb()
+    {
+        using var server = new FakeDatabaseServer();
+        using var connection = await OpenAsync(server);
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT N FROM FAIL";
+        Assert.Throws<InvalidOperationException>(() => cmd.ExecuteReader());
+
+        Assert.Equal(new ushort[] { CreateRpb, Prepare, DeleteRpb }, server.RequestIds);
     }
 
     [Fact]
@@ -256,5 +267,168 @@ public class DatabaseFlowTests
         using var tx = connection.BeginTransaction();
 
         Assert.Throws<InvalidOperationException>(() => connection.BeginTransaction());
+    }
+
+    private static int IdleSessions(Db2Connection connection)
+        => HostServerConnectionPool<SharpSeries.HostServer.HostServerConnectionManager>.IdleCount(connection.ConnectionString);
+
+    [Fact]
+    public async Task DisposeReturnsTheSessionToThePool()
+    {
+        using var server = new FakeDatabaseServer();
+        var connection = await OpenAsync(server);
+        Assert.Equal(0, IdleSessions(connection));
+
+        connection.Dispose();
+
+        Assert.Equal(ConnectionState.Closed, connection.State);
+        Assert.Equal(1, IdleSessions(connection));
+    }
+
+    [Fact]
+    public async Task ClosingTheConnectionReleasesCursorsOfReadersLeftOpen()
+    {
+        using var server = new FakeDatabaseServer();
+        server.Blocks.Enqueue(new RowBlock(new[] { 1, 2 }));            // more rows may follow
+        using var connection = await OpenAsync(server);
+
+        var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT N FROM T";
+        var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+
+        connection.Close();
+
+        Assert.Equal(new ushort[] { CreateRpb, Prepare, OpenFetch, CloseCursor, DeleteRpb }, server.RequestIds);
+        Assert.Equal(1, IdleSessions(connection));
+
+        // The reader is cut off from the session, which may now belong to someone else.
+        Assert.Throws<InvalidOperationException>(() => reader.Read());
+        int requests = server.RequestIds.Count;
+        reader.Dispose();
+        Assert.Equal(requests, server.RequestIds.Count);
+    }
+
+    [Fact]
+    public async Task UnexpectedReplyBreaksTheSessionAndKeepsItOutOfThePool()
+    {
+        using var server = new FakeDatabaseServer();
+        using var connection = await OpenAsync(server);
+        server.NextReplyIdOverride = 0x2801;
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "UPDATE T SET N = 1";
+        var ex = Assert.Throws<InvalidDataException>(() => cmd.ExecuteNonQuery());
+        Assert.Contains("0x2801", ex.Message);
+
+        connection.Close();
+        Assert.Equal(0, IdleSessions(connection));
+    }
+
+    [Fact]
+    public async Task ConcurrentUseOfOneConnectionIsRefusedNotInterleaved()
+    {
+        using var server = new FakeDatabaseServer();
+        using var connection = await OpenAsync(server);
+        server.HoldReplies = new TaskCompletionSource();
+
+        using var first = connection.CreateCommand();
+        first.CommandText = "UPDATE T SET N = 1";
+        var running = Task.Run(() => first.ExecuteNonQuery());
+        while (server.RequestIds.Count == 0) await Task.Delay(5);
+
+        using var second = connection.CreateCommand();
+        second.CommandText = "UPDATE T SET N = 2";
+        var ex = Assert.Throws<InvalidOperationException>(() => second.ExecuteNonQuery());
+        Assert.Contains("busy", ex.Message);
+
+        server.HoldReplies.SetResult();
+        server.HoldReplies = null;
+        await running;
+        Assert.Equal(new[] { "UPDATE T SET N = 1" }, server.ExecutedSql);
+    }
+
+    [Fact]
+    public async Task CancellingWhileAReplyIsOutstandingBreaksTheSession()
+    {
+        using var server = new FakeDatabaseServer();
+        server.Blocks.Enqueue(new RowBlock(new[] { 1 }));
+        using var connection = await OpenAsync(server);
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT N FROM T";
+        using var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+
+        server.HoldReplies = new TaskCompletionSource();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(cts.Token));
+        server.HoldReplies.SetResult();
+
+        connection.Close();
+        Assert.Equal(0, IdleSessions(connection));
+    }
+
+    [Fact]
+    public async Task SqlTextAndPacketsStayOutOfTheLogUnlessAskedFor()
+    {
+        using var server = new FakeDatabaseServer();
+        using var connection = await OpenAsync(server);
+        var log = new List<string>();
+        var (level, action, sensitive) = (SharpSeries.Logging.Db2Logger.Level, SharpSeries.Logging.Db2Logger.LogAction, SharpSeries.Logging.Db2Logger.IncludeSensitiveData);
+        try
+        {
+            SharpSeries.Logging.Db2Logger.Level = SharpSeries.Logging.Db2LogLevel.Trace;
+            SharpSeries.Logging.Db2Logger.LogAction = (_, m) => { lock (log) log.Add(m); };
+
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "UPDATE T SET CARD = ?";
+            cmd.Parameters.Add(new Db2Parameter { Value = "4111111111111111" });
+            cmd.ExecuteNonQuery();
+
+            string text;
+            lock (log) text = string.Join("\n", log);
+            Assert.DoesNotContain("4111111111111111", text);
+            Assert.DoesNotContain("UPDATE", text);
+            Assert.DoesNotContain(connection.ConnectionString, text);
+
+            SharpSeries.Logging.Db2Logger.IncludeSensitiveData = true;
+            cmd.ExecuteNonQuery();
+            lock (log) text = string.Join("\n", log);
+            Assert.Contains("4111111111111111", text);
+        }
+        finally
+        {
+            (SharpSeries.Logging.Db2Logger.Level, SharpSeries.Logging.Db2Logger.LogAction, SharpSeries.Logging.Db2Logger.IncludeSensitiveData) = (level, action, sensitive);
+        }
+    }
+
+    [Fact]
+    public async Task NoRequestNamesAnSqlPackage()
+    {
+        // A named package that exists but was made by CRTSQLPKG fails cursor opens with
+        // SQL0827, so by default no request may carry package code points or names.
+        using var server = new FakeDatabaseServer();
+        server.Blocks.Enqueue(new RowBlock(new[] { 1 }, 2, 700));
+        using var connection = await OpenAsync(server);
+
+        ReadAll(connection);
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE T SET N = 1";
+            cmd.ExecuteNonQuery();
+        }
+        using (var tx = connection.BeginTransaction()) tx.Rollback();
+
+        byte[] qzdapkg = SharpSeries.Encoding.CcsidConverter.GetBytes(37, "QZDAPKG");
+        byte[] qgpl = SharpSeries.Encoding.CcsidConverter.GetBytes(37, "QGPL");
+        foreach (var request in server.Requests)
+        {
+            var cps = DatabaseRequestGoldenTests.CodePoints(request, request.Length);
+            Assert.DoesNotContain((ushort)0x3804, cps);
+            Assert.DoesNotContain((ushort)0x3801, cps);
+            Assert.Equal(-1, request.AsSpan().IndexOf(qzdapkg));
+            Assert.Equal(-1, request.AsSpan().IndexOf(qgpl));
+        }
     }
 }

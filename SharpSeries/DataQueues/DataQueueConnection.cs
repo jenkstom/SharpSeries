@@ -88,34 +88,56 @@ public sealed class DataQueueConnection : IDisposable
 
         Db2Logger.Trace($"[{nameof(DataQueueConnection)}] Opening data queue connection to {_connectionStringBuilder.Server}");
 
-        _session = await HostServerConnectionPool<DataQueueConnectionManager>.GetConnectionAsync(
-            "dtaq|" + _connectionStringBuilder.ConnectionString,
-            async ct =>
+        var b = _connectionStringBuilder;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (b.ConnectionTimeout > 0)
+            timeout.CancelAfter(TimeSpan.FromSeconds(b.ConnectionTimeout));
+
+        async Task<DataQueueConnectionManager> CreateAsync(CancellationToken ct)
+        {
+            var session = new DataQueueConnectionManager();
+            try
             {
-                var session = new DataQueueConnectionManager();
-                await session.ConnectAndAuthenticateAsync(
-                    _connectionStringBuilder.Server,
-                    _connectionStringBuilder.UserID,
-                    _connectionStringBuilder.Password,
-                    ct);
+                await session.ConnectAndAuthenticateAsync(b.Server, b.UserID, b.Password, ct);
                 return session;
-            },
-            cancellationToken);
+            }
+            catch
+            {
+                session.Disconnect();
+                throw;
+            }
+        }
+
+        try
+        {
+            _session = b.Pooling
+                ? await HostServerConnectionPool<DataQueueConnectionManager>.GetConnectionAsync(PoolKey, CreateAsync, timeout.Token, b.PoolOptions)
+                : await CreateAsync(timeout.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Connecting to {b.Server} did not complete within {b.ConnectionTimeout} seconds ('Connection Timeout').");
+        }
     }
 
+    private string PoolKey => "dtaq|" + _connectionStringBuilder.ConnectionString;
+
     /// <summary>
-    /// Closes the connection. Instead of dropping the physical session, this returns it
-    /// to the pool to be reused by future connections with the same connection string.
+    /// Closes the connection. A healthy session goes back to the pool for reuse. One left
+    /// unusable, for example by cancelling a read that was still waiting on the server
+    /// (whose reply would otherwise reach the next user), is disconnected instead.
     /// </summary>
     public void Close()
     {
-        if (_session != null)
-        {
-            HostServerConnectionPool<DataQueueConnectionManager>.ReturnConnection(
-                "dtaq|" + _connectionStringBuilder.ConnectionString,
-                _session);
-            _session = null;
-        }
+        var session = _session;
+        if (session == null) return;
+        _session = null;
+
+        session.EndLease();
+        if (_connectionStringBuilder.Pooling)
+            HostServerConnectionPool<DataQueueConnectionManager>.ReturnConnection(PoolKey, session);
+        else
+            session.Disconnect();
     }
 
     /// <summary>

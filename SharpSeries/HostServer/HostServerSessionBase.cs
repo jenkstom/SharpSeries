@@ -31,6 +31,46 @@ public abstract class HostServerSessionBase
     private byte[] _clientSeed = new byte[8];
     private byte[] _serverSeed = new byte[8];
 
+    // 1 while a request has been sent and its reply not yet fully read.
+    private int _replyPending;
+
+    /// <summary>Reply ID of the sign-on seed exchange (request 0x7001).</summary>
+    public const ushort SeedExchangeReplyId = 0xF001;
+
+    /// <summary>Reply ID of the start-server request (0x7002).</summary>
+    public const ushort StartServerReplyId = 0xF002;
+
+    /// <summary>
+    /// True once the conversation with the server can no longer be trusted: the socket
+    /// failed, a reply was malformed or unexpected, or an operation was cancelled after
+    /// its request was sent (its reply would otherwise reach the next caller).
+    /// A broken session is never pooled.
+    /// </summary>
+    public bool IsBroken { get; private set; }
+
+    /// <summary>
+    /// True when the session can safely be handed to another caller: connected, not
+    /// broken, no reply outstanding, and the server has not closed the socket.
+    /// </summary>
+    public bool CanBeReused => !IsBroken && Volatile.Read(ref _replyPending) == 0 && _stream?.IsAlive == true;
+
+    /// <summary>
+    /// Incremented each time the session's owner releases it. Objects tied to one use of
+    /// the session (a data reader, for instance) record it and stop talking to the server
+    /// once it changes, so they never act on a session someone else now holds.
+    /// </summary>
+    public int LeaseGeneration => Volatile.Read(ref _leaseGeneration);
+    private int _leaseGeneration;
+
+    /// <summary>Marks the end of the current owner's use of the session.</summary>
+    public void EndLease() => Interlocked.Increment(ref _leaseGeneration);
+
+    /// <summary>
+    /// A reply ID accepted in place of the expected one, if the service answers errors
+    /// with a common reply (the data queue server does). Null for none.
+    /// </summary>
+    protected virtual ushort? AlternateReplyId => null;
+
     /// <summary>
     /// The host-server identifier stamped into every packet header for this service
     /// (e.g. 0xE004 for the SQL database server, 0xE007 for the data queue server).
@@ -79,19 +119,22 @@ public abstract class HostServerSessionBase
         // Both the client and server generate 8-byte random seeds.
         // These seeds are combined with the user and password to prevent replay attacks.
         Db2Logger.Debug($"[{GetType().Name}] Performing Step 1: Exchange Random Seeds (0x7001)");
-        new Random().NextBytes(_clientSeed);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(_clientSeed);
         await SendRandomSeedsRequestAsync(_clientSeed, cancellationToken);
-        var reply7001 = await ReceiveReplyWithBodyAsync(0x7001, cancellationToken);
+        var reply7001 = await ReceiveReplyWithBodyAsync(SeedExchangeReplyId, cancellationToken)
+            ?? throw new IOException("Host Server closed the connection during the seed exchange.");
 
-        int passwordLevel = 2; // Default to SHA-1 or higher if not specified
-        if (reply7001 != null && reply7001.Length >= 32)
-        {
-            // The server tells us its maximum supported authentication level (DES vs SHA-1)
-            passwordLevel = reply7001[5];
-            // Extract the server's 8-byte seed from the packet body
-            Array.Copy(reply7001, 24, _serverSeed, 0, 8);
-            Db2Logger.Debug($"[{GetType().Name}] Server password level: {passwordLevel}");
-        }
+        if (reply7001.Length < 32)
+            throw new InvalidDataException($"Seed exchange reply is too short ({reply7001.Length} bytes).");
+        int seedRc = BinaryPrimitives.ReadInt32BigEndian(reply7001.AsSpan(20, 4));
+        if (seedRc != 0)
+            throw new InvalidOperationException($"Host Server rejected the seed exchange. Return code: 0x{seedRc:X8}");
+
+        // The server tells us its maximum supported authentication level (DES vs SHA-1)
+        int passwordLevel = reply7001[5];
+        // Extract the server's 8-byte seed from the packet body
+        Array.Copy(reply7001, 24, _serverSeed, 0, 8);
+        Db2Logger.Debug($"[{GetType().Name}] Server password level: {passwordLevel}");
 
         // 4. Handshake Step 2: Start Server Challenge
         // Send the hashed credentials back to the server.
@@ -99,7 +142,7 @@ public abstract class HostServerSessionBase
         await SendStartServerChallengeAsync(user, password, _clientSeed, _serverSeed, passwordLevel, cancellationToken);
 
         // Wait for the final authentication reply
-        var reply2800 = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken);
+        var reply2800 = await ReceiveReplyWithBodyAsync(StartServerReplyId, cancellationToken);
 
         // Check for valid response envelope
         if (reply2800 == null || reply2800.Length < 24)
@@ -179,7 +222,7 @@ public abstract class HostServerSessionBase
         // Inject the 8-byte client seed payload
         Array.Copy(clientSeed, 0, packet, 20, 8);
 
-        if (_stream != null) await _stream.WriteAsync(packet, cancellationToken);
+        await SendPacketAsync(packet, cancellationToken);
     }
 
     /// <summary>
@@ -285,27 +328,29 @@ public abstract class HostServerSessionBase
         BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset + 4), 0x1104);
         Array.Copy(userEbcdicBytes, 0, packet, offset + 6, userEbcdicBytes.Length);
 
-        if (_stream != null) await _stream.WriteAsync(packet, cancellationToken);
+        // Never dumped to the log: the token can be attacked offline.
+        await SendPacketAsync(packet, cancellationToken, redact: true);
     }
 
     /// <summary>
     /// Helper to await a specific reply packet without returning a body payload.
     /// </summary>
-    protected async Task ReceiveReplyAsync(ushort expectedReplyCodePoint, CancellationToken cancellationToken)
-    {
-        await ReceiveReplyWithBodyAsync(expectedReplyCodePoint, cancellationToken);
-    }
+    protected async Task<byte[]> ReceiveReplyAsync(ushort expectedReplyCodePoint, CancellationToken cancellationToken)
+        => await ReceiveReplyWithBodyAsync(expectedReplyCodePoint, cancellationToken)
+           ?? throw new IOException("Host Server closed the connection before replying.");
 
     /// <summary>
-    /// Listens on the network stream and fully reads the next host-server boundary packet into memory.
-    /// Handles packet boundary chunking dynamically.
+    /// Reads the reply to the request just sent: the whole packet, however TCP splits it.
+    /// Checks that it comes from this service and carries the expected reply ID (or the
+    /// service's <see cref="AlternateReplyId"/>). Returns null if the server closed the
+    /// connection before the reply began. Any failure marks the session broken.
     /// </summary>
     protected async Task<byte[]?> ReceiveReplyWithBodyAsync(ushort expectedReplyCodePoint, CancellationToken cancellationToken)
     {
         try
         {
             Db2Logger.Trace($"[{GetType().Name}] Waiting for reply, expecting ReqRep ID 0x{expectedReplyCodePoint:X4}...");
-            if (_stream == null) return null;
+            if (_stream == null) throw new InvalidOperationException("Session is not connected.");
 
             // Packet boundary framing logic: First 4 bytes explicitly dictate the entire packet length.
             byte[] header = new byte[4];
@@ -313,6 +358,7 @@ public abstract class HostServerSessionBase
             if (bytesRead == 0)
             {
                 Db2Logger.Warn($"[{GetType().Name}] Received 0 bytes (connection closed by server?)");
+                IsBroken = true;
                 return null;
             }
             if (bytesRead < 4)
@@ -330,12 +376,23 @@ public abstract class HostServerSessionBase
             if (bytesRead < totalLength)
                 throw new IOException($"Host Server closed the connection after {bytesRead} of {totalLength} reply bytes.");
 
+            ushort serverId = BinaryPrimitives.ReadUInt16BigEndian(result.AsSpan(6, 2));
             ushort repId = BinaryPrimitives.ReadUInt16BigEndian(result.AsSpan(18, 2));
             Db2Logger.Debug($"[{GetType().Name}] Received {totalLength} bytes, ReqRep ID 0x{repId:X4}");
+
+            if (serverId != ServerId)
+                throw new InvalidDataException($"Reply is for server 0x{serverId:X4}, not 0x{ServerId:X4}.");
+            if (repId != expectedReplyCodePoint && repId != AlternateReplyId)
+                throw new InvalidDataException($"Expected reply 0x{expectedReplyCodePoint:X4} but received 0x{repId:X4}.");
+
+            Volatile.Write(ref _replyPending, 0);
             return result;
         }
         catch (Exception ex)
         {
+            // The reply was not consumed cleanly: whatever arrives next cannot be matched
+            // to a request, so this session must not be used again.
+            IsBroken = true;
             Db2Logger.Error($"[{GetType().Name}] Error receiving reply: {ex.Message}");
             throw;
         }
@@ -366,17 +423,35 @@ public abstract class HostServerSessionBase
     public void Disconnect()
     {
         Db2Logger.Info($"[{GetType().Name}] Disconnecting physical stream.");
+        IsBroken = true;
         _stream?.Dispose();
         _stream = null;
     }
 
     /// <summary>
-    /// Writes a raw packet to the server stream if the session is connected.
+    /// Sends a request. Every request is answered, and the reply must be read with
+    /// <see cref="ReceiveReplyWithBodyAsync"/> before the next request is sent: a second
+    /// caller using the session at the same time gets an exception here instead of
+    /// receiving someone else's reply.
     /// </summary>
-    protected Task SendPacketAsync(Memory<byte> packet, CancellationToken cancellationToken)
+    protected async Task SendPacketAsync(Memory<byte> packet, CancellationToken cancellationToken, bool redact = false)
     {
         if (_stream == null) throw new InvalidOperationException("Session is not connected.");
-        return _stream.WriteAsync(packet, cancellationToken);
+        if (IsBroken) throw new InvalidOperationException("The connection to the Host Server is broken and cannot be used.");
+        if (Interlocked.CompareExchange(ref _replyPending, 1, 0) != 0)
+            throw new InvalidOperationException(
+                "The connection is already busy with another request. A connection supports one operation at a time; use a separate connection per thread.");
+
+        try
+        {
+            await _stream.WriteAsync(packet, cancellationToken, redact);
+        }
+        catch
+        {
+            // A partly written request leaves the server mid-packet.
+            IsBroken = true;
+            throw;
+        }
     }
 
     /// <summary>

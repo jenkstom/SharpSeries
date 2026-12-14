@@ -24,19 +24,34 @@ public static class ConnectionPool
     /// <param name="cancellationToken">A token to abort connection attempts if taking too long.</param>
     /// <returns>A connected and authenticated <see cref="HostServerConnectionManager"/> ready for DRDA commands.</returns>
     public static async Task<HostServerConnectionManager> GetConnectionAsync(
-        string connectionString, string host, int port, string user, string password, CancellationToken cancellationToken)
+        string connectionString, string host, int port, string user, string password, CancellationToken cancellationToken,
+        PoolOptions? options = null)
     {
-        Db2Logger.Trace($"[{nameof(ConnectionPool)}] Requesting connection to {host}:{port}");
+        Db2Logger.Trace($"[{nameof(ConnectionPool)}] Requesting connection to {host}");
 
         return await HostServerConnectionPool<HostServerConnectionManager>.GetConnectionAsync(
             connectionString,
-            async ct =>
-            {
-                var newConnection = new HostServerConnectionManager();
-                await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, ct);
-                return newConnection;
-            },
-            cancellationToken);
+            ct => CreateAsync(host, port, user, password, ct),
+            cancellationToken,
+            options);
+    }
+
+    /// <summary>
+    /// Signs on a new, unpooled session. If sign-on fails the socket is closed.
+    /// </summary>
+    public static async Task<HostServerConnectionManager> CreateAsync(string host, int port, string user, string password, CancellationToken cancellationToken)
+    {
+        var newConnection = new HostServerConnectionManager();
+        try
+        {
+            await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, cancellationToken);
+            return newConnection;
+        }
+        catch
+        {
+            newConnection.Disconnect();
+            throw;
+        }
     }
 
     /// <summary>
@@ -45,6 +60,12 @@ public static class ConnectionPool
     /// </summary>
     public static void ReturnConnection(string connectionString, HostServerConnectionManager connection)
         => HostServerConnectionPool<HostServerConnectionManager>.ReturnConnection(connectionString, connection);
+
+    /// <summary>
+    /// Disconnects a session that must not be reused and frees its place in the pool.
+    /// </summary>
+    public static void DiscardConnection(string connectionString, HostServerConnectionManager connection)
+        => HostServerConnectionPool<HostServerConnectionManager>.DiscardConnection(connectionString, connection);
 
     /// <summary>
     /// Forcefully empties all pooled connection queues and severs their underlying TCP/IP sockets.

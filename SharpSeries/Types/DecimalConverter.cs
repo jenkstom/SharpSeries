@@ -1,102 +1,89 @@
-using System.Buffers;
+using System.Numerics;
 
 namespace SharpSeries.Types;
 
+/// <summary>
+/// Decodes IBM i packed and zoned decimal fields exactly. Values that do not fit a
+/// .NET <see cref="decimal"/> (more than 28-29 significant digits, or a scale above 28)
+/// throw <see cref="OverflowException"/> instead of coming back wrong, and invalid digit
+/// or sign nibbles throw <see cref="InvalidDataException"/>.
+/// </summary>
 public static class DecimalConverter
 {
     /// <summary>
-    /// Parses an IBM i Packed Decimal (COMP-3) from a ReadOnlySpan of bytes into a C# decimal.
-    /// In packed decimal, each byte contains two decimal digits (nibbles), except the last 
-    /// byte which contains one digit and the sign nibble.
-    /// Positive signs: 0xA, 0xC, 0xE, 0xF (usually 0xF)
-    /// Negative signs: 0xB, 0xD (usually 0xD)
+    /// Parses a packed decimal (COMP-3): two digits per byte, the last byte holding one
+    /// digit and the sign nibble (0xB or 0xD negative; 0xA, 0xC, 0xE, 0xF positive).
     /// </summary>
     public static decimal ReadPackedDecimal(ReadOnlySpan<byte> source, int scale)
     {
-        if (source.IsEmpty) return 0m;
+        if (source.IsEmpty) throw new InvalidDataException("Packed decimal field is empty.");
 
-        long value = 0;
-        bool isNegative = false;
-
+        BigInteger value = BigInteger.Zero;
         for (int i = 0; i < source.Length; i++)
         {
             byte b = source[i];
-
-            if (i == source.Length - 1)
-            {
-                // Last byte: Top nibble is a digit, bottom nibble is the sign
-                int digit = b >> 4;
-                value = (value * 10) + digit;
-
-                int signNibble = b & 0x0F;
-                isNegative = (signNibble == 0x0B || signNibble == 0x0D);
-            }
-            else
-            {
-                // Two digits per byte
-                int topDigit = b >> 4;
-                int bottomDigit = b & 0x0F;
-
-                value = (value * 10) + topDigit;
-                value = (value * 10) + bottomDigit;
-            }
+            value = value * 10 + Digit(b >> 4, source);
+            if (i < source.Length - 1)
+                value = value * 10 + Digit(b & 0x0F, source);
         }
 
-        decimal result = new decimal(value);
-        if (isNegative) result = -result;
-        
-        // Apply scale
-        if (scale > 0)
-        {
-             // This is a simplistic scale applicator. In a production scenario 
-             // we'd construct the decimal using its internal constructor to avoid loss
-             // of precision on very large numbers.
-             result /= (decimal)Math.Pow(10, scale);
-        }
-
-        return result;
+        return ToDecimal(value, IsNegativeSign(source[^1] & 0x0F, source), scale);
     }
 
     /// <summary>
-    /// Parses an IBM i Zoned Decimal.
-    /// Each byte is a digit (in EBCDIC usually 0xF0-0xF9). The sign is stored in the top 
-    /// nibble of the last byte (0xD for negative, 0xF for positive).
+    /// Parses a zoned decimal: one digit per byte in the low nibble, the sign in the zone
+    /// (high) nibble of the last byte.
     /// </summary>
     public static decimal ReadZonedDecimal(ReadOnlySpan<byte> source, int scale)
     {
-        if (source.IsEmpty) return 0m;
+        if (source.IsEmpty) throw new InvalidDataException("Zoned decimal field is empty.");
 
-        long value = 0;
-        bool isNegative = false;
+        BigInteger value = BigInteger.Zero;
+        foreach (byte b in source)
+            value = value * 10 + Digit(b & 0x0F, source);
 
-        for (int i = 0; i < source.Length; i++)
+        return ToDecimal(value, IsNegativeSign(source[^1] >> 4, source), scale);
+    }
+
+    private static int Digit(int nibble, ReadOnlySpan<byte> source)
+        => nibble <= 9 ? nibble : throw new InvalidDataException($"Invalid decimal digit 0x{nibble:X} in {Convert.ToHexString(source)}.");
+
+    private static bool IsNegativeSign(int nibble, ReadOnlySpan<byte> source) => nibble switch
+    {
+        0xB or 0xD => true,
+        0xA or 0xC or 0xE or 0xF => false,
+        _ => throw new InvalidDataException($"Invalid decimal sign 0x{nibble:X} in {Convert.ToHexString(source)}."),
+    };
+
+    /// <summary>
+    /// Builds an exact decimal from an unscaled integer and a scale (value × 10^-scale).
+    /// </summary>
+    internal static decimal ToDecimal(BigInteger unscaled, bool negative, int scale)
+    {
+        if (scale < 0)
         {
-            byte b = source[i];
-            
-            if (i == source.Length - 1)
-            {
-                // Last byte contains the sign in the zone nibble
-                int signZone = b >> 4;
-                isNegative = (signZone == 0x0B || signZone == 0x0D);
-                int digit = b & 0x0F;
-                value = (value * 10) + digit;
-            }
-            else
-            {
-                // Strip the EBCDIC zone (usually 0xF) and take the digit
-                int digit = b & 0x0F;
-                value = (value * 10) + digit;
-            }
+            unscaled *= BigInteger.Pow(10, -scale);
+            scale = 0;
         }
 
-        decimal result = new decimal(value);
-        if (isNegative) result = -result;
-
-        if (scale > 0)
+        // decimal holds 96 bits with a scale of at most 28. Drop trailing zeros that only
+        // pad the scale; anything still out of range cannot be represented exactly.
+        while ((scale > 28 || unscaled.GetBitLength() > 96) && scale > 0 && unscaled % 10 == 0)
         {
-            result /= (decimal)Math.Pow(10, scale);
+            unscaled /= 10;
+            scale--;
         }
 
-        return result;
+        if (scale > 28 || unscaled.GetBitLength() > 96)
+            throw new OverflowException(
+                $"The value {(negative ? "-" : "")}{unscaled}E-{scale} does not fit a .NET decimal. CAST it to VARCHAR, DOUBLE or a smaller DECIMAL in the query.");
+
+        byte[] bytes = unscaled.ToByteArray(isUnsigned: true, isBigEndian: false);
+        Span<byte> words = stackalloc byte[12];
+        bytes.AsSpan(0, Math.Min(bytes.Length, 12)).CopyTo(words);
+        int lo = BitConverter.ToInt32(words[..4]);
+        int mid = BitConverter.ToInt32(words[4..8]);
+        int hi = BitConverter.ToInt32(words[8..12]);
+        return new decimal(lo, mid, hi, negative && !unscaled.IsZero, (byte)scale);
     }
 }

@@ -41,11 +41,18 @@ public class HostServerStream : IDisposable
         _stream = sslStream;
     }
 
-    public async Task WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Writes a packet. Its bytes are logged at Trace only when
+    /// <see cref="Db2Logger.IncludeSensitiveData"/> is on and <paramref name="redact"/> is false:
+    /// packets carry SQL text, row data and queue entries, and sign-on packets carry the
+    /// password token, which is never logged.
+    /// </summary>
+    public async Task WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default, bool redact = false)
     {
         if (Db2Logger.Level <= Db2LogLevel.Trace)
         {
-            Db2Logger.Trace($"[{nameof(HostServerStream)}] --> SEND to {_host}:{_port} [{buffer.Length} bytes]: {Convert.ToHexString(buffer.Span)}");
+            string body = Db2Logger.IncludeSensitiveData && !redact ? ": " + Convert.ToHexString(buffer.Span) : "";
+            Db2Logger.Trace($"[{nameof(HostServerStream)}] --> SEND to {_host}:{_port} [{buffer.Length} bytes]{body}");
         }
         await _stream.WriteAsync(buffer, cancellationToken);
     }
@@ -56,10 +63,33 @@ public class HostServerStream : IDisposable
         
         if (bytesRead > 0 && Db2Logger.Level <= Db2LogLevel.Trace)
         {
-            Db2Logger.Trace($"[{nameof(HostServerStream)}] <-- RECV from {_host}:{_port} [{bytesRead} bytes]: {Convert.ToHexString(buffer.Span.Slice(0, bytesRead))}");
+            string body = Db2Logger.IncludeSensitiveData ? ": " + Convert.ToHexString(buffer.Span.Slice(0, bytesRead)) : "";
+            Db2Logger.Trace($"[{nameof(HostServerStream)}] <-- RECV from {_host}:{_port} [{bytesRead} bytes]{body}");
         }
         
         return bytesRead;
+    }
+
+    /// <summary>
+    /// True while the socket is connected and the server has not closed its end.
+    /// A closed peer shows up as "readable with nothing to read"; a server that sent
+    /// unsolicited data also fails the check, since the session is out of step.
+    /// </summary>
+    public bool IsAlive
+    {
+        get
+        {
+            try
+            {
+                var socket = _client.Client;
+                if (socket == null || !socket.Connected) return false;
+                return !socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0;
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or SocketException)
+            {
+                return false;
+            }
+        }
     }
 
     public void Dispose()

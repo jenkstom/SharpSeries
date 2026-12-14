@@ -84,8 +84,9 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
     }
 
     /// <summary>
-    /// The Default Coded Character Set Identifier (CCSID) to fall back to when interpreting network EBCDIC bytes.
-    /// IBM i typically defaults to 37 for USA/Canada.
+    /// The CCSID used to encode and decode data queue entries and keys (default 37).
+    /// SQL does not use it: each result column carries its own CCSID from the server,
+    /// and statement text is sent as UTF-16.
     /// </summary>
     public int Ccsid 
     { 
@@ -102,4 +103,40 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
         get => TryGetValue("Read Only", out var v) && bool.TryParse(v?.ToString(), out var b) && b;
         set => this["Read Only"] = value;
     }
+
+    /// <summary>
+    /// Whether sessions are pooled and reused (default true). With pooling off, Close
+    /// signs off and every Open signs on again.
+    /// </summary>
+    public bool Pooling
+    {
+        get => !TryGetValue("Pooling", out var v) || !bool.TryParse(v?.ToString(), out var b) || b;
+        set => this["Pooling"] = value;
+    }
+
+    /// <summary>
+    /// The most sessions open at once for this connection string, in use or idle
+    /// (default 100). Open waits for a free one up to <see cref="ConnectionTimeout"/>.
+    /// </summary>
+    public int MaxPoolSize
+    {
+        get => TryGetValue("Max Pool Size", out var v) && int.TryParse(v?.ToString(), out var n) && n > 0 ? n : 100;
+        set => this["Max Pool Size"] = value;
+    }
+
+    /// <summary>
+    /// Seconds Open may take, covering both the wait for a pooled session and signing on
+    /// (default 30; 0 waits indefinitely).
+    /// </summary>
+    public int ConnectionTimeout
+    {
+        get => TryGetValue("Connection Timeout", out var v) && int.TryParse(v?.ToString(), out var n) && n >= 0 ? n : 30;
+        set => this["Connection Timeout"] = value;
+    }
+
+    /// <summary>The pool limits this connection string asks for.</summary>
+    internal SharpSeries.Pool.PoolOptions PoolOptions => new(
+        MaxPoolSize,
+        ConnectionTimeout == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(ConnectionTimeout),
+        SharpSeries.Pool.PoolOptions.Default.IdleTimeout);
 }

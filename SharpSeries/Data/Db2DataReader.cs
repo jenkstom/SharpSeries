@@ -2,6 +2,7 @@ using System;
 using System.Data.Common;
 using SharpSeries.HostServer;
 using SharpSeries.Encoding;
+using SharpSeries.Types;
 
 namespace SharpSeries.Data;
 
@@ -21,6 +22,10 @@ public class Db2DataReader : DbDataReader
     private readonly string? _cursorName;
     private bool? _hasRows;
 
+    // The session lease this reader belongs to; once its connection closes, the session
+    // may belong to someone else and the reader must not talk to it.
+    private readonly int _leaseGeneration;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="Db2DataReader"/> class using the decoded query results.
     /// </summary>
@@ -35,7 +40,11 @@ public class Db2DataReader : DbDataReader
         _result = result ?? new QueryResult();
         _manager = manager;
         _cursorName = cursorName ?? _result.CursorName;
+        _leaseGeneration = manager?.LeaseGeneration ?? 0;
     }
+
+    // True while the connection that opened this reader still holds the session.
+    private bool OwnsSession => _manager != null && _manager.LeaseGeneration == _leaseGeneration;
 
     /// <summary>
     /// Gets a value indicating the depth of nesting for the current row. Always 0 since Db2 doesn't support nested result sets.
@@ -79,7 +88,15 @@ public class Db2DataReader : DbDataReader
         }
     }
 
-    private bool CanFetch => _manager != null && !_isClosed;
+    private bool CanFetch
+    {
+        get
+        {
+            if (_manager == null || _isClosed) return false;
+            if (!OwnsSession) throw new InvalidOperationException("The connection this reader belongs to has been closed.");
+            return true;
+        }
+    }
 
     /// <summary>
     /// Releases the managed resources used by the <see cref="Db2DataReader"/> and optionally releases the unmanaged resources.
@@ -101,8 +118,9 @@ public class Db2DataReader : DbDataReader
         if (_isClosed) return;
         _isClosed = true;
 
-        // If we have an active cursor and connection, tell the server we're done
-        if (_manager != null)
+        // If we have an active cursor and our connection still holds the session, tell the
+        // server we're done. (Closing the connection already released the cursor.)
+        if (_manager != null && OwnsSession && !_manager.IsBroken)
         {
             try
             {
@@ -114,12 +132,17 @@ public class Db2DataReader : DbDataReader
                         _manager.CloseCursorAsync(_cursorName).GetAwaiter().GetResult();
                 }
 
+                if (_result.RpbId > 0)
+                    _manager.DeleteRpbAsync(_result.RpbId).GetAwaiter().GetResult();
+
                 if (!_manager.InTransaction)
                     _manager.CommitAsync().GetAwaiter().GetResult();
             }
-            catch
+            catch (Exception ex)
             {
-                // Swallow errors on close to prevent crashing the caller if the network dropped
+                // Don't throw from Close/Dispose. A transport failure has marked the session
+                // broken, so it will not be pooled; the connection's Close releases leftovers.
+                SharpSeries.Logging.Db2Logger.Warn($"[{nameof(Db2DataReader)}] Closing the cursor failed: {ex.Message}");
             }
         }
     }
@@ -141,6 +164,8 @@ public class Db2DataReader : DbDataReader
     {
         if (_isClosed)
             throw new InvalidOperationException("The data reader is closed.");
+        if (_manager != null && !OwnsSession)
+            throw new InvalidOperationException("The connection this reader belongs to has been closed.");
 
         if (_currentIndex + 1 < _result.Rows.Count)
         {
@@ -191,73 +216,22 @@ public class Db2DataReader : DbDataReader
 
         var rowData = _result.Rows[_currentIndex];
         var col = _result.Columns[ordinal];
-        
+
         // Calculate where our specific column's data starts in the continuous byte array for this row
         int offset = 0;
         for (int i = 0; i < ordinal; i++)
-        {
             offset += _result.Columns[i].Length;
+
+        if (offset + col.Length > rowData.Length)
+            throw new InvalidDataException($"Row data is {rowData.Length} bytes, too short for column {ordinal} ('{col.Name}').");
+
+        try
+        {
+            return ColumnDecoder.Decode(col, rowData.AsSpan(offset, col.Length));
         }
-        
-        if (offset >= rowData.Length) return DBNull.Value;
-        
-        // Extract the exact bytes pertaining only to this cell
-        int readLen = Math.Min(col.Length, rowData.Length - offset);
-        byte[] cell = new byte[readLen];
-        Array.Copy(rowData, offset, cell, 0, readLen);
-
-        // DRDA type codes: even numbers usually indicate NOT NULL, odd numbers indicate NULLABLE
-        // We strip the lowest bit to simplify switching logic
-        int t = col.Type & ~1;
-
-        try {
-            switch(t) {
-                case 452: // CHAR (Fixed Length)
-                case 453:
-                    // Convert raw EBCDIC bytes directly to a .NET string using the IBM i CCSID
-                    return CcsidConverter.GetString(col.Ccsid, cell).TrimEnd();
-                    
-                case 448: // VARCHAR (Variable Length)
-                case 449:
-                    // VARCHARs start with a 2-byte length header in big-endian format
-                    int strLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(cell.AsSpan(0, 2));
-                    return CcsidConverter.GetString(col.Ccsid, cell.AsSpan(2, strLen)).TrimEnd();
-                    
-                case 484: // PACKED DECIMAL (COMP-3)
-                case 485:
-                    return SharpSeries.Types.DecimalConverter.ReadPackedDecimal(cell, col.Scale);
-                    
-                case 488: // ZONED DECIMAL
-                case 489:
-                    return SharpSeries.Types.DecimalConverter.ReadZonedDecimal(cell, col.Scale);
-                    
-                case 496: // INTEGER (4-byte)
-                case 497:
-                    // IBM i always transmits numerics in big-endian format
-                    return System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(cell);
-                    
-                case 500: // SMALLINT (2-byte)
-                case 501:
-                    return System.Buffers.Binary.BinaryPrimitives.ReadInt16BigEndian(cell);
-                    
-                case 492: // BIGINT (8-byte)
-                case 493:
-                    return System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(cell);
-                    
-                case 384: // DATE
-                case 385:
-                    return SharpSeries.Types.DateTimeConverter.ReadDate(cell, col.Ccsid);
-                    
-                case 392: // TIMESTAMP
-                case 393:
-                    return SharpSeries.Types.DateTimeConverter.ReadTimestamp(cell, col.Ccsid);
-                    
-                default:
-                    // Fallback to reading as standard EBCDIC text if unknown
-                    return CcsidConverter.GetString(37, cell).TrimEnd();
-            }
-        } catch {
-            return "???"; // Safe failure if parsing logic bombs out
+        catch (Exception ex) when (ex is InvalidDataException or FormatException)
+        {
+            throw new InvalidDataException($"Column {ordinal} ('{col.Name}', {ColumnDecoder.TypeName(col)}) holds data that cannot be read: {ex.Message}", ex);
         }
     }
 
@@ -279,52 +253,29 @@ public class Db2DataReader : DbDataReader
     public override string GetName(int ordinal) => _result.Columns[ordinal].Name;
 
     /// <summary>
-    /// Gets the column ordinal, given the name of the column.
+    /// Gets the column ordinal, given the name of the column: an exact match first, then a
+    /// case-insensitive one. Throws <see cref="IndexOutOfRangeException"/> if there is none.
     /// </summary>
-    public override int GetOrdinal(string name) => _result.Columns.FindIndex(c => c.Name == name);
-
-    /// <summary>
-    /// Gets a string representing the data type of the specified column.
-    /// </summary>
-    public override string GetDataTypeName(int ordinal)
+    public override int GetOrdinal(string name)
     {
-        if (ordinal < 0 || ordinal >= _result.Columns.Count) throw new ArgumentOutOfRangeException(nameof(ordinal));
-        
-        int t = _result.Columns[ordinal].Type & ~1;
-        return t switch
-        {
-            452 or 453 => "CHAR",
-            448 or 449 => "VARCHAR",
-            484 or 485 => "DECIMAL",
-            488 or 489 => "DECIMAL",
-            496 or 497 => "INTEGER",
-            500 or 501 => "SMALLINT",
-            492 or 493 => "BIGINT",
-            384 or 385 => "DATE",
-            392 or 393 => "TIMESTAMP",
-            _ => "VARCHAR" // Default fallback string representation
-        };
+        int index = _result.Columns.FindIndex(c => c.Name == name);
+        if (index < 0)
+            index = _result.Columns.FindIndex(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 ? index : throw new IndexOutOfRangeException($"No column named '{name}'.");
     }
 
     /// <summary>
-    /// Gets the .NET <see cref="Type"/> that is the data type of the object.
+    /// Gets the Db2 name of the specified column's data type (CHAR, DECIMAL, TIMESTAMP, ...).
     /// </summary>
-    public override Type GetFieldType(int ordinal)
-    {
-        if (ordinal < 0 || ordinal >= _result.Columns.Count) throw new ArgumentOutOfRangeException(nameof(ordinal));
-        
-        int t = _result.Columns[ordinal].Type & ~1;
-        return t switch
-        {
-            452 or 453 or 448 or 449 => typeof(string),
-            484 or 485 or 488 or 489 => typeof(decimal),
-            496 or 497 => typeof(int),
-            500 or 501 => typeof(short),
-            492 or 493 => typeof(long),
-            384 or 385 or 392 or 393 => typeof(DateTime),
-            _ => typeof(string)
-        };
-    }
+    public override string GetDataTypeName(int ordinal) => ColumnDecoder.TypeName(Column(ordinal));
+
+    /// <summary>
+    /// Gets the .NET <see cref="Type"/> that <see cref="GetValue"/> returns for the column.
+    /// </summary>
+    public override Type GetFieldType(int ordinal) => ColumnDecoder.FieldType(Column(ordinal));
+
+    private ColumnDef Column(int ordinal)
+        => ordinal >= 0 && ordinal < _result.Columns.Count ? _result.Columns[ordinal] : throw new ArgumentOutOfRangeException(nameof(ordinal));
 
     // Standard ADO.NET strongly-typed accessors.
     // These retrieve the value as an object using GetValue() and forcibly cast to expected types.
@@ -332,8 +283,13 @@ public class Db2DataReader : DbDataReader
     public override string GetString(int ordinal)
     {
         var val = GetValue(ordinal);
-        if (val == DBNull.Value) throw new InvalidCastException("Column is null");
-        return val.ToString()!;
+        return val switch
+        {
+            string s => s,
+            DBNull => throw new InvalidCastException("Column is null"),
+            byte[] => throw new InvalidCastException($"Column {ordinal} holds binary data; use GetBytes or GetFieldValue<byte[]>."),
+            _ => Convert.ToString(val, System.Globalization.CultureInfo.InvariantCulture)!,
+        };
     }
 
     public override int GetInt32(int ordinal)
@@ -364,11 +320,38 @@ public class Db2DataReader : DbDataReader
         return Convert.ToByte(val);
     }
 
-    public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => 0; // Unimplemented
-    
+    /// <summary>
+    /// Copies bytes of a binary column into <paramref name="buffer"/>, or returns the
+    /// column's length when <paramref name="buffer"/> is null.
+    /// </summary>
+    public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length)
+    {
+        if (GetValue(ordinal) is not byte[] data)
+            throw new InvalidCastException($"Column {ordinal} is not binary.");
+        return CopySegment(data, dataOffset, buffer, bufferOffset, length);
+    }
+
     public override char GetChar(int ordinal) => Convert.ToChar(GetValue(ordinal));
-    
-    public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => 0; // Unimplemented
+
+    /// <summary>
+    /// Copies characters of a text column into <paramref name="buffer"/>, or returns the
+    /// column's length when <paramref name="buffer"/> is null.
+    /// </summary>
+    public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length)
+    {
+        if (GetValue(ordinal) is not string text)
+            throw new InvalidCastException($"Column {ordinal} is not text.");
+        return CopySegment(text.ToCharArray(), dataOffset, buffer, bufferOffset, length);
+    }
+
+    private static long CopySegment<T>(T[] data, long dataOffset, T[]? buffer, int bufferOffset, int length)
+    {
+        if (buffer == null) return data.Length;
+        if (dataOffset < 0 || dataOffset > data.Length) throw new ArgumentOutOfRangeException(nameof(dataOffset));
+        int count = (int)Math.Min(length, data.Length - dataOffset);
+        Array.Copy(data, dataOffset, buffer, bufferOffset, count);
+        return count;
+    }
 
     public override decimal GetDecimal(int ordinal)
     {
@@ -415,7 +398,7 @@ public class Db2DataReader : DbDataReader
         return Convert.ToBoolean(val);
     }
 
-    public override System.Collections.IEnumerator GetEnumerator() => throw new NotImplementedException();
+    public override System.Collections.IEnumerator GetEnumerator() => new DbEnumerator(this, closeReader: false);
 
     /// <summary>
     /// Populates an array of objects with the column values of the current record.

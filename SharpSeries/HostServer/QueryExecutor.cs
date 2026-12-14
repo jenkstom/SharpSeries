@@ -33,14 +33,9 @@ namespace SharpSeries.HostServer
             var stmtNameBytes = CcsidConverter.GetBytes(37, statementName.PadRight(10, ' ').Substring(0, 10));
             int stmtNameLL = 10 + stmtNameBytes.Length;
 
-            var pkgLibBytes = CcsidConverter.GetBytes(37, "QGPL      ");
-            int pkgLibLL = 10 + pkgLibBytes.Length;
-
-            var pkgNameBytes = CcsidConverter.GetBytes(37, "QZDAPKG   ");
-            int pkgNameLL = 10 + pkgNameBytes.Length;
-
-            int parms = 8;
-            length = 40 + stmtNameLL + extSqlLL + 8 + 7 + 7 + pkgLibLL + pkgNameLL + 7;
+            // No SQL package (0x3801/0x3804): see WriteCreateRpb.
+            int parms = 6;
+            length = 40 + stmtNameLL + extSqlLL + 8 + 7 + 7 + 7;
             
             BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
             buffer.Span[4] = 0; buffer.Span[5] = 0;
@@ -93,23 +88,7 @@ namespace SharpSeries.HostServer
             BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3809);
             buffer.Span[offset+6] = 0x80; offset += 7;
 
-            // P6: 0x3801 Package Library = "QGPL" (EBCDIC)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)pkgLibLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3801);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)pkgLibBytes.Length);
-            pkgLibBytes.CopyTo(buffer.Span.Slice(offset+10, pkgLibBytes.Length));
-            offset += pkgLibLL;
-
-            // P7: 0x3804 Package Name = "QZDAPKG" (EBCDIC)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)pkgNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3804);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)pkgNameBytes.Length);
-            pkgNameBytes.CopyTo(buffer.Span.Slice(offset+10, pkgNameBytes.Length));
-            offset += pkgNameLL;
-
-            // P8: 0x3829 Extended Column Descriptor Option = 0xF1
+            // P6: 0x3829 Extended Column Descriptor Option = 0xF1
             BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 7);
             BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3829);
             buffer.Span[offset+6] = 0xF1; offset += 7;
@@ -127,14 +106,13 @@ namespace SharpSeries.HostServer
             var cursorNameBytes = CcsidConverter.GetBytes(37, cursorName.PadRight(10, ' ').Substring(0, 10));
             int cursorNameLL = 10 + cursorNameBytes.Length;
             
-            // Hardcoded fallback package details based on JTOpen defaults
-            var pkgNameBytes = CcsidConverter.GetBytes(37, "QZDAPKG   ");
-            int pkgNameLL = 10 + pkgNameBytes.Length;
-            var pkgLibBytes = CcsidConverter.GetBytes(37, "QGPL      ");
-            int pkgLibLL = 10 + pkgLibBytes.Length;
-
-            int parms = 4;
-            length = 40 + stmtNameLL + cursorNameLL + pkgNameLL + pkgLibLL;
+            // No SQL package name or library (0x3804/0x3801). Naming one makes the server
+            // use that *SQLPKG if it exists; a package created by CRTSQLPKG rather than by
+            // the host server then fails cursor opens with SQL0827 ("not created using the
+            // QSQPRCED API"). JTOpen sends a package only with "extended dynamic" on,
+            // after creating the package itself.
+            int parms = 2;
+            length = 40 + stmtNameLL + cursorNameLL;
             
             BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
             buffer.Span[4] = 0; buffer.Span[5] = 0;
@@ -156,7 +134,7 @@ namespace SharpSeries.HostServer
             
             int offset = 40;
             
-            // Parameter Mapping: Statement, Cursor, Object Package, Object Library
+            // Parameter Mapping: Statement, Cursor
             
             // 0x3806 Prepare Statement Name
             BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)stmtNameLL);
@@ -173,114 +151,6 @@ namespace SharpSeries.HostServer
             BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)cursorNameBytes.Length);
             cursorNameBytes.CopyTo(buffer.Span.Slice(offset+10, cursorNameBytes.Length));
             offset += cursorNameLL;
-
-            // 0x3804 Package Name
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)pkgNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3804);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)pkgNameBytes.Length);
-            pkgNameBytes.CopyTo(buffer.Span.Slice(offset+10, pkgNameBytes.Length));
-            offset += pkgNameLL;
-
-            // 0x3801 Package Library
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)pkgLibLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3801);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)pkgLibBytes.Length);
-            pkgLibBytes.CopyTo(buffer.Span.Slice(offset+10, pkgLibBytes.Length));
-            offset += pkgLibLL;
-        }
-
-        /// <summary>
-        /// Formats an "Execute Or Open & Describe" (0x1812) packet.
-        /// This is an optimized network combination command when you need to run queries immediately.
-        /// Currently partially implemented; primarily relies on WritePrepareAndExecute instead for simpler paths.
-        /// </summary>
-        public static void WriteExecuteOrOpenAndDescribe(Memory<byte> buffer, int rpbId, string sql, string cursorName, out int length)
-        {
-            // Similar mapping to Prepare, with combined options logic.
-            var sqlBytes = CcsidConverter.GetBytes(37, sql);
-            int sqlLL = 10 + sqlBytes.Length;
-
-            var cursorNameBytes = CcsidConverter.GetBytes(37, cursorName.PadRight(10, ' ').Substring(0, 10));
-            int cursorNameLL = 10 + cursorNameBytes.Length;
-
-            var pkgNameBytes = CcsidConverter.GetBytes(37, "QZDAPKG   ");
-            int pkgNameLL = 10 + pkgNameBytes.Length;
-
-            var pkgLibBytes = CcsidConverter.GetBytes(37, "QGPL      ");
-            int pkgLibLL = 10 + pkgLibBytes.Length;
-
-            int parms = 7;
-            length = 40 + sqlLL + cursorNameLL + pkgNameLL + pkgLibLL + 7 + 7 + 10;
-            
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
-            buffer.Span[4] = 0; buffer.Span[5] = 0;
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(6, 2), 0xE004);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(8, 4), 0); // CS Instance
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(12, 4), 1); // Corr
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(16, 2), 20); // Template
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(18, 2), 0x1812); // Action: Execute or Open & Describe
-            
-            // ORS Bitmap - 0x8C000000 = Request Return Immediate, Data Format shape, Result Data mapping
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(20, 4), 0x8C000000); 
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(24, 4), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(28, 2), 1); // Return ORS handle
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(30, 2), 1); // Fill ORS handle
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(32, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(34, 2), (ushort)rpbId); // RPB ID
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(36, 2), 0); // descriptor
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(38, 2), (ushort)parms);
-            
-            int offset = 40;
-
-            // 0x3807 SQL Statement Text
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)sqlLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3807);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)sqlBytes.Length);
-            sqlBytes.CopyTo(buffer.Span.Slice(offset+10, sqlBytes.Length));
-            offset += sqlLL;
-
-            // 0x380B Cursor Name
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)cursorNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x380B); 
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)cursorNameBytes.Length);
-            cursorNameBytes.CopyTo(buffer.Span.Slice(offset+10, cursorNameBytes.Length));
-            offset += cursorNameLL;
-
-            // 0x3804 Package Name
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)pkgNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3804); 
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)pkgNameBytes.Length);
-            pkgNameBytes.CopyTo(buffer.Span.Slice(offset+10, pkgNameBytes.Length));
-            offset += pkgNameLL;
-
-            // 0x3801 Package Library
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)pkgLibLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3801); 
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)pkgLibBytes.Length);
-            pkgLibBytes.CopyTo(buffer.Span.Slice(offset+10, pkgLibBytes.Length));
-            offset += pkgLibLL;
-
-            // 0x3809 Open Attributes (0x80 = READ_ONLY)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 7);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3809);
-            buffer.Span[offset+6] = 0x80; offset += 7;
-
-            // 0x380A Describe Option
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 7);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x380A);
-            buffer.Span[offset+6] = 0xD5; offset += 7;
-
-            // 0x380C Blocking Factor
-            // Ask the server to send up to 32 rows per network response
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 10);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x380C);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset+6, 4), 32); offset += 10;
         }
 
         /// <summary>

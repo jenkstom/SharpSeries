@@ -41,6 +41,27 @@ public class DatabaseRequestGoldenTests
     }
 
     [Fact]
+    public void DeleteRpbMatchesJtopenLayout()
+    {
+        byte[] buffer = new byte[40];
+        HostServerConnectionManager.WriteDeleteRpb(buffer, rpbId: 9);
+
+        byte[] expected = Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x28 },   // total length 40
+            new byte[] { 0x00, 0x00, 0xE0, 0x04 },   // header ID, server ID: database
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
+            new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
+            new byte[] { 0x00, 0x14, 0x1D, 0x02 },   // template length 20, ReqRep ID: delete RPB
+            new byte[] { 0x80, 0x00, 0x00, 0x00 },   // ORS: return data
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // reserved
+            new byte[] { 0x00, 0x01, 0x00, 0x01 },   // return / fill ORS handles
+            new byte[] { 0x00, 0x00, 0x00, 0x09 },   // based-on ORS handle, RPB handle
+            new byte[] { 0x00, 0x00, 0x00, 0x00 });  // descriptor handle, parameter count 0
+
+        Assert.Equal(expected, buffer);
+    }
+
+    [Fact]
     public void PrepareAndExecuteSendsUtf16Text()
     {
         const string sql = "INSERT INTO T VALUES ('Zoë ✓')";
@@ -104,5 +125,78 @@ public class DatabaseRequestGoldenTests
     public void SnapshotIsolationIsRejected()
     {
         Assert.Throws<NotSupportedException>(() => HostServerConnectionManager.MapIsolationLevel(IsolationLevel.Snapshot));
+    }
+
+    [Fact]
+    public void ConnectRequestsIsoDateAndTimeFormats()
+    {
+        byte[] buffer = new byte[HostServerConnectionManager.SetDateTimeFormatPacketLength];
+        HostServerConnectionManager.WriteSetDateTimeFormat(buffer);
+
+        byte[] expected = Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x38 },   // total length 56
+            new byte[] { 0x00, 0x00, 0xE0, 0x04 },   // header ID, server ID: database
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
+            new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
+            new byte[] { 0x00, 0x14, 0x1F, 0x80 },   // template length 20, ReqRep ID: set SQL attributes
+            new byte[] { 0x80, 0x00, 0x00, 0x00 },   // ORS: return data
+            new byte[12],                            // reserved, handles: connection level
+            new byte[] { 0x00, 0x00, 0x00, 0x02 },   // descriptor handle, parameter count 2
+            new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x07, 0x00, 0x05 },  // date format: ISO
+            new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x09, 0x00, 0x02 }); // time format: ISO
+
+        Assert.Equal(expected, buffer);
+    }
+
+    /// <summary>Code points of the LL/CP parameters following the 40-byte header and template.</summary>
+    internal static List<ushort> CodePoints(byte[] packet, int length)
+    {
+        var cps = new List<ushort>();
+        for (int offset = 40; offset + 6 <= length;)
+        {
+            int ll = BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(offset, 4));
+            cps.Add(BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(offset + 4, 2)));
+            offset += ll;
+        }
+        return cps;
+    }
+
+    [Fact]
+    public void CreateRpbNamesOnlyTheStatementAndCursor()
+    {
+        byte[] buffer = new byte[256];
+        QueryExecutor.WriteCreateRpb(buffer, rpbId: 3, "S000003", "C000003", out int length);
+
+        byte[] Name(ushort cp, string name) => Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x14 }, new[] { (byte)(cp >> 8), (byte)cp },
+            new byte[] { 0x00, 0x25, 0x00, 0x0A },                  // CCSID 37, length 10
+            SharpSeries.Encoding.CcsidConverter.GetBytes(37, name.PadRight(10)));
+
+        byte[] expected = Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x50 },   // total length 80
+            new byte[] { 0x00, 0x00, 0xE0, 0x04 },   // header ID, server ID: database
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
+            new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
+            new byte[] { 0x00, 0x14, 0x1D, 0x00 },   // template length 20, ReqRep ID: create RPB
+            new byte[] { 0x80, 0x00, 0x00, 0x00 },   // ORS: return data
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // reserved
+            new byte[] { 0x00, 0x01, 0x00, 0x01 },   // return / fill ORS handles
+            new byte[] { 0x00, 0x00, 0x00, 0x03 },   // based-on ORS handle, RPB handle
+            new byte[] { 0x00, 0x00, 0x00, 0x02 },   // descriptor handle, parameter count 2
+            Name(0x3806, "S000003"),
+            Name(0x380B, "C000003"));
+
+        Assert.Equal(expected, buffer.AsSpan(0, length).ToArray());
+    }
+
+    [Fact]
+    public void PrepareSendsNoSqlPackage()
+    {
+        byte[] buffer = new byte[QueryExecutor.StatementBufferSize("SELECT 1 FROM SYSIBM.SYSDUMMY1")];
+        QueryExecutor.WritePrepareRequest(buffer, rpbId: 3, "SELECT 1 FROM SYSIBM.SYSDUMMY1", "S000003", out int length);
+
+        Assert.Equal(6, BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(38, 2)));
+        Assert.Equal(new ushort[] { 0x3806, 0x3831, 0x3812, 0x380A, 0x3809, 0x3829 }, CodePoints(buffer, length));
+        Assert.Equal(length, BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(0, 4)));
     }
 }

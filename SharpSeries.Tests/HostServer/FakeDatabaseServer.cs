@@ -24,6 +24,12 @@ internal sealed class FakeDatabaseServer : IDisposable
     /// <summary>Blocks of rows returned by the open request, then by each fetch, in order.</summary>
     public Queue<RowBlock> Blocks { get; } = new();
 
+    /// <summary>When set, the next reply carries this ReqRep ID instead of 0x2800.</summary>
+    public ushort? NextReplyIdOverride { get; set; }
+
+    /// <summary>When set, the server holds every reply until this task completes.</summary>
+    public TaskCompletionSource? HoldReplies { get; set; }
+
     /// <summary>Columns described by the prepare reply: one INTEGER column named "N".</summary>
     public const int RowSize = 4;
 
@@ -86,6 +92,13 @@ internal sealed class FakeDatabaseServer : IDisposable
 
                 lock (_gate) _requests.Add(packet);
                 byte[] reply = Respond(packet);
+                if (NextReplyIdOverride is ushort replyId)
+                {
+                    BinaryPrimitives.WriteUInt16BigEndian(reply.AsSpan(18, 2), replyId);
+                    NextReplyIdOverride = null;
+                }
+                if (HoldReplies is { } hold)
+                    await hold.Task;
                 await stream.WriteAsync(reply);
             }
         }
@@ -124,7 +137,7 @@ internal sealed class FakeDatabaseServer : IDisposable
                 return sql.Contains("FAIL") ? Reply(2, -204) : Reply(0, 0);
 
             case 0x1803: // Prepare and describe: one INTEGER column
-                return Reply(0, 0, FormatBlock());
+                return ReadExtendedSqlText(request).Contains("FAIL") ? Reply(2, -204) : Reply(0, 0, FormatBlock());
 
             case 0x180E: // Open, describe, fetch
             case 0x180B: // Fetch
@@ -207,11 +220,14 @@ internal sealed record RowBlock(int[] Values, int ErrorClass = 0, int ReturnCode
 /// </summary>
 internal sealed class TestDatabaseSession : HostServerConnectionManager
 {
-    public static async Task<TestDatabaseSession> AttachAsync(FakeDatabaseServer server)
+    public static Task<TestDatabaseSession> AttachAsync(FakeDatabaseServer server) => AttachAsync(server.Port);
+
+    /// <summary>Connects a session to any loopback listener.</summary>
+    public static async Task<TestDatabaseSession> AttachAsync(int port)
     {
         var session = new TestDatabaseSession();
         session._stream = new HostServerStream();
-        await session._stream.ConnectAsync("127.0.0.1", server.Port);
+        await session._stream.ConnectAsync("127.0.0.1", port);
         return session;
     }
 }

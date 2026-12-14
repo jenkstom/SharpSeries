@@ -26,6 +26,9 @@ public class DataQueueConnectionManager : HostServerSessionBase
     // runtime anyway, so this fallback only matters if the mapper is unreachable.
     protected override int FallbackPort => 8474;
 
+    // Errors on any request come back as the common reply.
+    protected override ushort? AlternateReplyId => DataQueueExecutor.CommonReplyId;
+
     /// <summary>
     /// Connects and authenticates to the data queue server, then performs the
     /// exchange-attributes handshake that must be the first data request on a new

@@ -114,44 +114,63 @@ public class Db2Connection : DbConnection
     }
 
     /// <summary>
-    /// Closes the connection to the database.
-    /// Instead of dropping the physical connection, this returns the underlying 
-    /// <see cref="HostServerConnectionManager"/> back to the <see cref="SharpSeries.Pool.ConnectionPool"/>
-    /// to be reused by future connections with the same connection string.
-    /// A transaction still active at this point is rolled back first, so the next user of
-    /// the pooled session never inherits uncommitted work. If that rollback fails the
-    /// session is discarded instead of pooled.
+    /// Closes the connection. With pooling on, the session goes back to the
+    /// <see cref="SharpSeries.Pool.ConnectionPool"/> for reuse, but only clean:
+    /// cursors and statements left open by unclosed readers are released, and an active
+    /// transaction is rolled back so the next user never inherits uncommitted work.
+    /// A session that cannot be cleaned, or whose connection failed, is disconnected
+    /// instead of pooled. Readers still open on this connection stop working.
     /// </summary>
     public override void Close()
     {
-        if (_state == ConnectionState.Open && HostServerManager != null)
+        if (_state != ConnectionState.Open || HostServerManager == null)
+            return;
+
+        var manager = HostServerManager;
+        HostServerManager = null;
+        _activeTransaction = null;
+
+        bool reusable = _connectionStringBuilder.Pooling && !manager.IsBroken;
+        if (reusable)
         {
-            var manager = HostServerManager;
-            HostServerManager = null;
-            _activeTransaction = null;
-
-            bool reusable = true;
-            if (manager.InTransaction)
+            try
             {
-                try
-                {
+                if (manager.InTransaction)
                     manager.RollbackTransactionAsync().GetAwaiter().GetResult();
-                }
-                catch
-                {
-                    reusable = false;
-                }
+                if (manager.OpenStatementCount > 0)
+                    manager.ReleaseStatementsAsync().GetAwaiter().GetResult();
             }
-
-            if (reusable)
-                SharpSeries.Pool.ConnectionPool.ReturnConnection(ConnectionString, manager);
-            else
-                manager.Disconnect();
-            
-            // Update ADO.NET state and notify listeners
-            _state = ConnectionState.Closed;
-            OnStateChange(new StateChangeEventArgs(ConnectionState.Open, ConnectionState.Closed));
+            catch (Exception ex)
+            {
+                SharpSeries.Logging.Db2Logger.Warn($"[{nameof(Db2Connection)}] Could not clean the session for reuse ({ex.Message}); disconnecting it.");
+                reusable = false;
+            }
         }
+
+        // From here on, readers created on this connection no longer touch the session.
+        manager.EndLease();
+
+        if (!_connectionStringBuilder.Pooling)
+            manager.Disconnect();
+        else if (reusable)
+            SharpSeries.Pool.ConnectionPool.ReturnConnection(ConnectionString, manager);
+        else
+            SharpSeries.Pool.ConnectionPool.DiscardConnection(ConnectionString, manager);
+
+        // Update ADO.NET state and notify listeners
+        _state = ConnectionState.Closed;
+        OnStateChange(new StateChangeEventArgs(ConnectionState.Open, ConnectionState.Closed));
+    }
+
+    /// <summary>
+    /// Closes the connection (returning its session to the pool), as ADO.NET requires of
+    /// Dispose, so a <c>using</c> block never leaks a session.
+    /// </summary>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            Close();
+        base.Dispose(disposing);
     }
 
     /// <summary>
@@ -164,9 +183,9 @@ public class Db2Connection : DbConnection
     }
 
     /// <summary>
-    /// Asynchronously opens a connection to a database.
-    /// This requests an established connection from the <see cref="SharpSeries.Pool.ConnectionPool"/>
-    /// and updates the connection state.
+    /// Asynchronously opens a connection: takes a healthy session from the pool, or signs
+    /// on a new one. 'Connection Timeout' bounds both the wait for a pooled session and
+    /// the sign-on.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the asynchronous operation.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
@@ -176,14 +195,22 @@ public class Db2Connection : DbConnection
         if (_state != ConnectionState.Closed)
             return;
 
-        // Retrieve a physical connection from the pool (or create a new one if necessary)
-        HostServerManager = await SharpSeries.Pool.ConnectionPool.GetConnectionAsync(
-            ConnectionString,
-            _connectionStringBuilder.Server, 
-            _connectionStringBuilder.Port, 
-            _connectionStringBuilder.UserID, 
-            _connectionStringBuilder.Password, 
-            cancellationToken);
+        var b = _connectionStringBuilder;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (b.ConnectionTimeout > 0)
+            timeout.CancelAfter(TimeSpan.FromSeconds(b.ConnectionTimeout));
+
+        try
+        {
+            HostServerManager = b.Pooling
+                ? await SharpSeries.Pool.ConnectionPool.GetConnectionAsync(
+                    ConnectionString, b.Server, b.Port, b.UserID, b.Password, timeout.Token, b.PoolOptions)
+                : await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Connecting to {b.Server} did not complete within {b.ConnectionTimeout} seconds ('Connection Timeout').");
+        }
 
         // Mark as open and notify listeners
         _state = ConnectionState.Open;

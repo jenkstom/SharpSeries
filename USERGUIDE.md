@@ -41,8 +41,11 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | **User ID** | Your IBM i user profile | (required) |
 | **Password** | Your IBM i password | (required) |
 | **Naming** | Naming convention: `SQL` (schema.table) or `System` (library/file) | `SQL` |
-| **CCSID** | EBCDIC Character Set Identifier for string conversions | `37` (US English) |
+| **CCSID** | Character set for data queue entries and keys. SQL ignores it: each result column carries its own CCSID. | `37` (US English) |
 | **Read Only** | Set to `true` to open the connection in read-only mode. Prevents `ExecuteNonQuery` calls (INSERT, UPDATE, DELETE, DDL). | `false` |
+| **Pooling** | Reuse signed-on sessions. With `false`, every `Open` signs on and every `Close` signs off. | `true` |
+| **Max Pool Size** | Most sessions open at once for this connection string, in use or idle. `Open` waits for one to come free. | `100` |
+| **Connection Timeout** | Seconds `Open` may take, covering both the wait for a pooled session and signing on. `0` waits indefinitely. Throws `TimeoutException`. | `30` |
 
 **Example:**
 ```text
@@ -72,6 +75,24 @@ using (var connection = new Db2Connection(connString))
 }
 // Connection is automatically returned to the pool on Dispose
 ```
+
+### Connection Pooling
+
+`Close()` and `Dispose()` return the session to a pool, keyed by the exact connection
+string. The pool only hands out sessions it can trust:
+
+- **Cleaned before reuse.** Closing a connection closes any cursors that unclosed readers
+  left open and rolls back an uncommitted transaction. A session that cannot be cleaned is
+  disconnected instead.
+- **Health-checked.** A session whose socket failed, whose server hung up, or whose
+  request was cancelled before its reply arrived is never pooled. Idle sessions are
+  closed after 5 minutes.
+- **One owner at a time.** A connection supports one operation at a time. A second
+  thread using the same connection while a request is outstanding gets an
+  `InvalidOperationException` ("busy") instead of someone else's reply. Use one
+  connection per thread.
+- **Readers belong to their connection.** After the connection closes, its readers stop
+  working: `Read()` throws.
 
 ---
 
@@ -116,6 +137,27 @@ using (var reader = command.ExecuteReader())
 }
 // The cursor is automatically closed when the reader is disposed
 ```
+
+### Column Types
+
+`GetValue` returns the following .NET types. A value the driver cannot represent exactly
+throws instead of coming back wrong: an `OverflowException` for numbers that do not fit a
+`decimal`, an `InvalidDataException` for malformed data, and a `NotSupportedException`
+(naming a CAST that works) for types it cannot read.
+
+| Db2 type | .NET type | Notes |
+|----------|-----------|-------|
+| CHAR, VARCHAR, GRAPHIC, VARGRAPHIC | `string` | CHAR and GRAPHIC are right-trimmed of padding blanks; VARCHAR values are returned exactly as stored. |
+| CHAR / VARCHAR FOR BIT DATA, BINARY, VARBINARY, ROWID | `byte[]` | |
+| SMALLINT, INTEGER, BIGINT | `short`, `int`, `long` | |
+| REAL, DOUBLE | `float`, `double` | |
+| DECIMAL, NUMERIC, DECFLOAT | `decimal` | Exact. Values beyond 28-29 significant digits throw `OverflowException`; CAST them to VARCHAR in the query. |
+| DATE, TIMESTAMP | `DateTime` | TIMESTAMP fractions beyond 7 digits are truncated to .NET's 100 ns resolution. |
+| TIME | `TimeSpan` | |
+| BOOLEAN, BLOB, CLOB, DBCLOB, XML | (not supported) | The server rejects these columns for this driver (SQL0101). CAST them, e.g. `CAST(FLAG AS SMALLINT)` or `CAST(NOTES AS VARCHAR(32000))`. |
+
+The connection asks the server for ISO dates and times when it signs on. Results then
+never depend on the job's date format, which may otherwise be a two-digit-year `*MDY`.
 
 ---
 
@@ -254,7 +296,9 @@ Console.WriteLine($"{attrs.QueueType}, max entry {attrs.MaxEntryLength} bytes");
   connection's server session until an entry arrives or the wait expires. Give each
   concurrent long-waiting consumer its own `DataQueueConnection`.
 - **Sessions are pooled** — closing a `DataQueueConnection` returns the physical session
-  to a pool, exactly like `Db2Connection`.
+  to a pool, exactly like `Db2Connection`. Cancelling a read that is still waiting on the
+  server leaves that session unusable (the server's reply is still to come), so it is
+  disconnected instead of pooled.
 - **Errors** — server rejections surface as `DataQueueException` with the raw
   `ReturnCode` and, when available, the CPF `MessageId` (e.g. `CPF9801` when the queue
   does not exist).
@@ -272,11 +316,35 @@ IBM i supports two naming conventions for qualifying objects:
 
 ### EBCDIC Encoding (CCSID)
 
-Because the IBM i stores text data natively in EBCDIC, all string conversions over the DRDA wire must account for specific character sets (CCSID).
+Because the IBM i stores text data natively in EBCDIC, all string conversions over the wire must account for specific character sets (CCSID).
 
-- The driver leverages `System.Text.Encoding.CodePages` for highly optimized conversions.
-- The default `CCSID=37` (Standard US English) is used if not specified.
-- If your system uses a different language character set (e.g., German, Japanese DBCS), ensure you set the correct `CCSID=xxx` in your connection string so that text like `VARCHAR` and `CHAR` decodes accurately.
+- **SQL results** are decoded with the CCSID the server reports for each column, so no
+  setting is needed. SQL statement text is sent as UTF-16.
+- **Supported CCSIDs**: the single-byte EBCDIC code pages, including the national ones
+  (273 Germany, 277 Denmark/Norway, 278 Finland/Sweden, 280 Italy, 284 Spain, 285 UK,
+  297 France, 500, 871, 1140–1149 and others), common ASCII/ISO code pages, UTF-8 (1208)
+  and UTF-16 (1200, 13488). CCSID 65535 columns are returned as `byte[]`.
+- **Not supported**: the mixed and double-byte CJK CCSIDs (930, 935, 937, 939, 1390,
+  1399, ...), which have no .NET encoding. Such columns throw `NotSupportedException`;
+  CAST them in the query, e.g. `CAST(NAME AS VARGRAPHIC(50) CCSID 1200)`.
+- **Data queues** use the connection string's `CCSID` (default 37) for entries and keys.
+
+### SQL Packages
+
+The driver does not use SQL packages (`*SQLPKG`): statements are prepared dynamically
+each time, and no request names a package. Earlier versions named `QGPL/QZDAPKG` on every
+statement; on systems where that package existed, created by `CRTSQLPKG` rather than by
+the host server, some queries failed to open with SQL0827. Extended dynamic support
+(package caching, as JTOpen's `extended dynamic` property offers) is not implemented.
+
+### Logging
+
+`Db2Logger` writes to the `Db2Logger.LogAction` you supply, at `Db2Logger.Level`. By
+default even `Trace` leaves out SQL text (which contains parameter values) and packet
+contents (which contain row data and queue entries). Set
+`Db2Logger.IncludeSensitiveData = true` to include them while diagnosing a problem, and
+treat the log as sensitive while it is on. Connection strings and the sign-on password
+token are never logged.
 
 ---
 
