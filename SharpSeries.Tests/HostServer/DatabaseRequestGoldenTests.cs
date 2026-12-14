@@ -1,0 +1,108 @@
+using System.Buffers.Binary;
+using System.Data;
+using SharpSeries.HostServer;
+using static SharpSeries.Tests.HostServer.HostServerSessionBaseTests;
+
+namespace SharpSeries.Tests.HostServer;
+
+/// <summary>
+/// Byte-level golden tests for database requests, derived from JTOpen
+/// DBSQLRequestDS / JDServerRowCache.fetch().
+/// </summary>
+public class DatabaseRequestGoldenTests
+{
+    [Fact]
+    public void FetchRequestMatchesJtopenLayout()
+    {
+        byte[] buffer = new byte[HostServerConnectionManager.FetchPacketLength];
+        HostServerConnectionManager.WriteFetch(buffer, rpbId: 7, blockingFactor: 64, out int length);
+
+        byte[] expected = Concat(
+            new byte[] { 0x00, 0x00, 0x00, 0x3A },   // total length 58
+            new byte[] { 0x00, 0x00 },               // header ID
+            new byte[] { 0xE0, 0x04 },               // server ID: database
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
+            new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
+            new byte[] { 0x00, 0x14 },               // template length 20
+            new byte[] { 0x18, 0x0B },               // ReqRep ID: fetch
+            new byte[] { 0x84, 0x00, 0x00, 0x00 },   // ORS: return data | result data
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // reserved
+            new byte[] { 0x00, 0x01 },               // return ORS handle
+            new byte[] { 0x00, 0x01 },               // fill ORS handle
+            new byte[] { 0x00, 0x00 },               // based-on ORS handle
+            new byte[] { 0x00, 0x07 },               // RPB handle
+            new byte[] { 0x00, 0x00 },               // parameter marker descriptor handle
+            new byte[] { 0x00, 0x02 },               // parameter count
+            new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x0E, 0x00, 0x00 },             // scroll option NEXT
+            new byte[] { 0x00, 0x00, 0x00, 0x0A, 0x38, 0x0C, 0x00, 0x00, 0x00, 0x40 }); // blocking factor 64
+
+        Assert.Equal(58, length);
+        Assert.Equal(expected, buffer);
+    }
+
+    [Fact]
+    public void PrepareAndExecuteSendsUtf16Text()
+    {
+        const string sql = "INSERT INTO T VALUES ('Zoë ✓')";
+        byte[] buffer = new byte[QueryExecutor.StatementBufferSize(sql)];
+        QueryExecutor.WritePrepareAndExecute(buffer, 3, sql, "S000003", out int length);
+
+        int sqlBlock = 40 + 20; // header + statement name block
+        Assert.Equal(0x3831, BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(sqlBlock + 4, 2)));
+        Assert.Equal(13488, BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(sqlBlock + 6, 2)));
+        Assert.Equal(sql, FakeDatabaseServer.ReadExtendedSqlText(buffer.AsSpan(0, length).ToArray()));
+        Assert.Equal(length, BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(0, 4)));
+    }
+
+    [Fact]
+    public void LongStatementsFitTheirBuffer()
+    {
+        string sql = "SELECT * FROM T WHERE A IN (" + string.Join(",", Enumerable.Range(0, 20_000)) + ")";
+        Assert.True(sql.Length > 100_000);
+
+        byte[] buffer = new byte[QueryExecutor.StatementBufferSize(sql)];
+        QueryExecutor.WritePrepareAndExecute(buffer, 1, sql, "S000001", out int length);
+        QueryExecutor.WritePrepareRequest(buffer, 1, sql, "S000001", out int prepareLength);
+
+        Assert.True(length <= buffer.Length && prepareLength <= buffer.Length);
+    }
+
+    [Theory]
+    [InlineData(0, 0, HostServerConnectionManager.BlockEnd.More)]
+    [InlineData(2, 10, HostServerConnectionManager.BlockEnd.More)]          // warning
+    [InlineData(1, 100, HostServerConnectionManager.BlockEnd.Last)]
+    [InlineData(2, 701, HostServerConnectionManager.BlockEnd.Last)]
+    [InlineData(2, 700, HostServerConnectionManager.BlockEnd.LastAndCursorClosed)]
+    [InlineData(2, -204, HostServerConnectionManager.BlockEnd.Error)]
+    public void BlockEndFollowsJtopenReturnCodes(int errorClass, int returnCode, HostServerConnectionManager.BlockEnd expected)
+    {
+        Assert.Equal(expected, HostServerConnectionManager.ClassifyBlockEnd(errorClass, returnCode));
+    }
+
+    [Theory]
+    [InlineData(4, 256)]
+    [InlineData(2048, 128)]
+    [InlineData(1_000_000, 1)]
+    [InlineData(0, 256)]
+    public void BlockingFactorScalesWithRowSize(int rowSize, int expected)
+    {
+        Assert.Equal(expected, HostServerConnectionManager.BlockingFactorFor(rowSize));
+    }
+
+    [Theory]
+    [InlineData(IsolationLevel.ReadUncommitted, "CHG")]
+    [InlineData(IsolationLevel.ReadCommitted, "CS")]
+    [InlineData(IsolationLevel.Unspecified, "CS")]
+    [InlineData(IsolationLevel.RepeatableRead, "ALL")]
+    [InlineData(IsolationLevel.Serializable, "RR")]
+    public void IsolationLevelsMapToCommitmentControlLevels(IsolationLevel level, string expected)
+    {
+        Assert.Equal(expected, HostServerConnectionManager.MapIsolationLevel(level));
+    }
+
+    [Fact]
+    public void SnapshotIsolationIsRejected()
+    {
+        Assert.Throws<NotSupportedException>(() => HostServerConnectionManager.MapIsolationLevel(IsolationLevel.Snapshot));
+    }
+}

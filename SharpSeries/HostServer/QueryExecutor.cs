@@ -286,17 +286,20 @@ namespace SharpSeries.HostServer
         /// <summary>
         /// Formats a "Prepare and Execute" (0x180D) packet.
         /// Ideal for Non-Query modifications (INSERT/UPDATE/DELETE).
+        /// The statement text is sent as UTF-16 (CCSID 13488, code point 0x3831), the same as
+        /// <see cref="WritePrepareRequest"/>, so no client-side EBCDIC conversion can lose
+        /// characters or turn a lookalike character into SQL syntax.
         /// </summary>
         public static void WritePrepareAndExecute(Memory<byte> buffer, int rpbId, string sql, string statementName, out int length)
         {
-            var sqlBytes = CcsidConverter.GetBytes(37, sql);
-            int sqlLL = 10 + sqlBytes.Length; // 10 bytes: 4 (LL) + 2 (CP) + 2 (CCSID) + 2 (Length)
+            var sqlBytes = System.Text.Encoding.BigEndianUnicode.GetBytes(sql);
+            int extSqlLL = 12 + sqlBytes.Length; // 4 (LL) + 2 (CP) + 2 (CCSID) + 4 (Length)
 
             var stmtNameBytes = CcsidConverter.GetBytes(37, statementName.PadRight(10, ' ').Substring(0, 10));
             int stmtNameLL = 10 + stmtNameBytes.Length;
 
-            int parms = 2; // Only sending the SQL texts
-            length = 40 + sqlLL + stmtNameLL;
+            int parms = 2; // Statement name and statement text
+            length = 40 + stmtNameLL + extSqlLL;
 
             BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
             buffer.Span[4] = 0; buffer.Span[5] = 0;
@@ -327,14 +330,20 @@ namespace SharpSeries.HostServer
             stmtNameBytes.CopyTo(buffer.Span.Slice(offset+10, stmtNameBytes.Length));
             offset += stmtNameLL;
 
-            // 0x3807 SQL Statement Text
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)sqlLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3807);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)sqlBytes.Length);
-            sqlBytes.CopyTo(buffer.Span.Slice(offset+10, sqlBytes.Length));
-            offset += sqlLL;
+            // 0x3831 Extended SQL Statement Text (CCSID 13488 = UTF-16BE, 4-byte length)
+            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)extSqlLL);
+            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3831);
+            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 13488);
+            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset+8, 4), (uint)sqlBytes.Length);
+            sqlBytes.CopyTo(buffer.Span.Slice(offset+12, sqlBytes.Length));
+            offset += extSqlLL;
         }
+
+        /// <summary>
+        /// Size of a request buffer large enough for any statement packet carrying
+        /// <paramref name="sql"/> as UTF-16 text plus the fixed parameters.
+        /// </summary>
+        public static int StatementBufferSize(string sql) => 1024 + sql.Length * 2;
 
         /// <summary>
         /// A network response parser specifically hunting for an SQL Communications Area (SQLCA) block within a reply.

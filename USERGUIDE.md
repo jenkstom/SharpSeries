@@ -101,7 +101,7 @@ Console.WriteLine($"Total customers: {result}");
 
 ## Reading Data
 
-To read result sets, use a `Db2DataReader`. The reader fetches all rows into memory when opened and iterates them locally.
+To read result sets, use a `Db2DataReader`. The reader receives the first block of rows when the query opens and fetches further blocks from the server as `Read()` / `ReadAsync()` reaches the end of each one, so large result sets are read in full without being held in memory all at once.
 
 ```csharp
 using var command = connection.CreateCommand();
@@ -121,7 +121,16 @@ using (var reader = command.ExecuteReader())
 
 ## Transactions
 
-The driver natively supports DRDA transactions via `RDBCMM` (commit) and `RDBRLLBCK` (rollback).
+`BeginTransaction()` puts the connection under IBM i commitment control (it runs `SET TRANSACTION ISOLATION LEVEL ...` on the server). Until the transaction is committed or rolled back, every command on the connection runs inside it and nothing is committed automatically. Disposing a transaction that was neither committed nor rolled back rolls it back, and so does closing the connection.
+
+| `IsolationLevel` | IBM i commitment control level |
+|---|---|
+| `ReadUncommitted` | `*CHG` |
+| `ReadCommitted` (default) | `*CS` |
+| `RepeatableRead` | `*ALL` |
+| `Serializable` | `*RR` |
+
+Tables changed inside a transaction must be journaled, as IBM i requires for any commitment control; otherwise the statement fails with SQL7008. After the transaction ends the connection returns to no commitment control (`*NONE`) and auto-commit.
 
 ```csharp
 using var transaction = connection.BeginTransaction();
@@ -158,7 +167,7 @@ When `ExecuteNonQuery` is called **without** an explicit transaction, the driver
 - **DDL (CREATE TABLE, DROP TABLE, etc.)** — auto-committed immediately after execution.
 - **Failed statements** — rolled back automatically; no uncommitted state is left on the connection.
 
-When an explicit transaction is started via `BeginTransaction()`, auto-commit is **not** applied. You must call `Commit()` or `Rollback()` explicitly.
+When an explicit transaction is started via `BeginTransaction()`, auto-commit is **not** applied: statements are neither committed after success nor rolled back after failure. You must call `Commit()` or `Rollback()` explicitly. Closing a data reader inside a transaction closes its cursor without committing.
 
 ---
 

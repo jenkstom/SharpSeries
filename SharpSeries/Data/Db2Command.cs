@@ -200,7 +200,7 @@ public class Db2Command : DbCommand
         var res = db2conn.HostServerManager.OpenQueryAsync(sql).GetAwaiter().GetResult();
         
         // Wrap the network response into an ADO.NET DataReader
-        return new Db2DataReader(res, db2conn.HostServerManager, db2conn.HostServerManager.LastCursorName);
+        return new Db2DataReader(res, db2conn.HostServerManager);
     }
 
     /// <summary>
@@ -226,113 +226,163 @@ public class Db2Command : DbCommand
             return sql;
 
         // Otherwise inject parameters inline
-        return SubstituteParameters(sql);
+        var parameters = new DbParameter[_parameters.Count];
+        for (int i = 0; i < parameters.Length; i++)
+            parameters[i] = _parameters[i];
+        return SubstituteParameters(sql, parameters);
     }
 
     /// <summary>
-    /// A temporary/naive parsing mechanism which manually escapes parameter values 
-    /// and injects them where '?' placeholders exist in the <see cref="CommandText"/>.
-    /// NOTE: Future versions should use true parameter binding over the DRDA protocol.
+    /// Replaces each <c>?</c> parameter marker in <paramref name="sql"/> with a SQL literal
+    /// for the matching parameter value. Markers inside string literals, delimited
+    /// identifiers ("..."), line comments (-- ...) and block comments (/* ... */) are left alone.
+    /// Throws when the number of markers differs from the number of parameters, rather
+    /// than silently sending a statement that does not mean what the caller wrote.
+    /// NOTE: This is client-side substitution, not server-side binding. String values are
+    /// escaped with <see cref="QuoteString"/>, and the statement text is sent to the server
+    /// as UTF-16 so no client-side code page conversion can alter the escaped literal.
     /// </summary>
-    private string SubstituteParameters(string sql)
+    internal static string SubstituteParameters(string sql, IReadOnlyList<DbParameter> parameters)
     {
-        var result = new StringBuilder(sql.Length + _parameters.Count * 32);
+        var result = new StringBuilder(sql.Length + parameters.Count * 32);
         int paramIndex = 0;
-        bool inString = false;
+        int i = 0;
 
-        // Loop through the input SQL character by character
-        for (int i = 0; i < sql.Length; i++)
+        while (i < sql.Length)
         {
             char c = sql[i];
 
-            if (c == '\'')
+            if (c == '\'' || c == '"')
             {
-                // Simple state machine to detect escaped quotes within string literals
-                if (inString && i + 1 < sql.Length && sql[i + 1] == '\'')
+                // String literal or delimited identifier: copy through to the matching
+                // closing delimiter. A doubled delimiter ('' or "") is an escaped one.
+                int close = i + 1;
+                while (close < sql.Length)
                 {
-                    result.Append("''"); // Output escaped quote
-                    i++; // Skip the second quote
-                    continue;
+                    if (sql[close] == c)
+                    {
+                        if (close + 1 < sql.Length && sql[close + 1] == c) { close += 2; continue; }
+                        break;
+                    }
+                    close++;
                 }
-                
-                inString = !inString; // Toggle string state
-                result.Append(c);
+                if (close >= sql.Length)
+                    throw new InvalidOperationException($"The command text has an unterminated {(c == '\'' ? "string literal" : "delimited identifier")}.");
+                result.Append(sql, i, close - i + 1);
+                i = close + 1;
             }
-            else if (c == '?' && !inString)
+            else if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
             {
-                // We've found an active substitution marker outside of a string literal
-                if (paramIndex < _parameters.Count)
-                {
-                    // Inject the formatted parameter literal directly into the SQL
-                    result.Append(FormatParameterValue(_parameters[paramIndex]));
-                    paramIndex++;
-                }
-                else
-                {
-                    // More markers than parameters, leave literal '?' in place
-                    result.Append(c);
-                }
+                // Line comment: runs to the end of the line.
+                int end = sql.IndexOfAny(new[] { '\r', '\n' }, i);
+                if (end < 0) end = sql.Length;
+                result.Append(sql, i, end - i);
+                i = end;
+            }
+            else if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
+            {
+                // Block comment.
+                int end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                if (end < 0)
+                    throw new InvalidOperationException("The command text has an unterminated /* comment.");
+                result.Append(sql, i, end + 2 - i);
+                i = end + 2;
+            }
+            else if (c == '?')
+            {
+                if (paramIndex >= parameters.Count)
+                    throw new InvalidOperationException($"The command text has more parameter markers than the {parameters.Count} parameter(s) supplied.");
+                result.Append(FormatParameterValue(parameters[paramIndex]));
+                paramIndex++;
+                i++;
             }
             else
             {
                 result.Append(c);
+                i++;
             }
         }
+
+        if (paramIndex != parameters.Count)
+            throw new InvalidOperationException($"The command text has {paramIndex} parameter marker(s) but {parameters.Count} parameter(s) were supplied.");
 
         return result.ToString();
     }
 
     /// <summary>
-    /// Converts a .NET object value found in a <see cref="DbParameter"/> into 
-    /// its Db2 SQL string equivalent, including proper escaping for strings and dates.
+    /// Characters other than the ASCII apostrophe that Unicode compatibility normalization
+    /// (NFKC) folds into an apostrophe. A converter on either side of the wire may turn
+    /// one of these into a real apostrophe after escaping, ending the literal early
+    /// (CCSID 37 best-fit maps U+FF07 to 0x7D, for example). They are escaped like an
+    /// apostrophe. The unit tests check this list against a full scan of the BMP.
     /// </summary>
-    private static string FormatParameterValue(DbParameter param)
+    internal static readonly char[] ApostropheLookalikes = { '\uFF07' };
+
+    /// <summary>
+    /// Formats a string as a single-quoted SQL literal. Apostrophes are doubled, and
+    /// apostrophe lookalikes are replaced by an escaped apostrophe ('').
+    /// </summary>
+    internal static string QuoteString(string value)
+    {
+        var sb = new StringBuilder(value.Length + 2);
+        sb.Append('\'');
+        foreach (char ch in value)
+        {
+            if (ch == '\'' || Array.IndexOf(ApostropheLookalikes, ch) >= 0)
+                sb.Append("''");
+            else
+                sb.Append(ch);
+        }
+        sb.Append('\'');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Converts a .NET object value found in a <see cref="DbParameter"/> into 
+    /// its Db2 SQL literal, including proper escaping for strings and dates.
+    /// Every format is culture-invariant.
+    /// </summary>
+    internal static string FormatParameterValue(DbParameter param)
     {
         if (param.Value == null || param.Value == DBNull.Value)
             return "NULL";
 
+        var inv = CultureInfo.InvariantCulture;
         var val = param.Value;
 
-        // Pattern matching and formatting for base types
-        if (val is string s)
-            return "'" + s.Replace("'", "''") + "'";
-        if (val is int i)
-            return i.ToString(CultureInfo.InvariantCulture);
-        if (val is long l)
-            return l.ToString(CultureInfo.InvariantCulture);
-        if (val is short sh)
-            return sh.ToString(CultureInfo.InvariantCulture);
-        if (val is decimal d)
-            return d.ToString(CultureInfo.InvariantCulture);
-        if (val is double dbl)
-            return dbl.ToString("R", CultureInfo.InvariantCulture);
-        if (val is float f)
-            return f.ToString("R", CultureInfo.InvariantCulture);
-        if (val is bool b)
-            return b ? "'1'" : "'0'"; // Db2 generally treats boolean-like fields as single char or int 1/0
-            
-        // Complex type formatting
-        if (val is DateTime dt)
+        switch (val)
         {
-            if (param.DbType == DbType.Date)
-                return "'" + dt.ToString("yyyy-MM-dd") + "'";
-            if (param.DbType == DbType.Time)
-                return "'" + dt.ToString("HH.mm.ss") + "'";
-                
-            // Timestamp format
-            return "'" + dt.ToString("yyyy-MM-dd-HH.mm.ss.ffffff") + "'";
+            case string s: return QuoteString(s);
+            case char ch: return QuoteString(ch.ToString());
+            case int i: return i.ToString(inv);
+            case long l: return l.ToString(inv);
+            case short sh: return sh.ToString(inv);
+            case byte by: return by.ToString(inv);
+            case sbyte sb: return sb.ToString(inv);
+            case ushort us: return us.ToString(inv);
+            case uint ui: return ui.ToString(inv);
+            case ulong ul: return ul.ToString(inv);
+            case decimal d: return d.ToString(inv);
+            case double dbl:
+                if (!double.IsFinite(dbl)) throw new ArgumentException($"Parameter value {dbl} cannot be sent to Db2.", param.ParameterName);
+                return dbl.ToString("R", inv);
+            case float f:
+                if (!float.IsFinite(f)) throw new ArgumentException($"Parameter value {f} cannot be sent to Db2.", param.ParameterName);
+                return f.ToString("R", inv);
+            case bool b: return b ? "'1'" : "'0'"; // Db2 generally treats boolean-like fields as single char or int 1/0
+            case DateTime dt:
+                if (param.DbType == DbType.Date)
+                    return "'" + dt.ToString("yyyy-MM-dd", inv) + "'";
+                if (param.DbType == DbType.Time)
+                    return "'" + dt.ToString("HH.mm.ss", inv) + "'";
+                return "'" + dt.ToString("yyyy-MM-dd-HH.mm.ss.ffffff", inv) + "'";
+            case DateOnly date: return "'" + date.ToString("yyyy-MM-dd", inv) + "'";
+            case TimeOnly time: return "'" + time.ToString("HH.mm.ss", inv) + "'";
+            case byte[] bytes: return "X'" + Convert.ToHexString(bytes) + "'"; // Hexadecimal literals
+            case Guid g: return "'" + g.ToString() + "'";
         }
-        
-        if (val is byte[] bytes)
-            return "X'" + Convert.ToHexString(bytes) + "'"; // Hexadecimal literals
-            
-        if (val is Guid g)
-            return "'" + g.ToString() + "'";
-            
-        if (val is byte by)
-            return by.ToString(CultureInfo.InvariantCulture);
 
-        // Fallback for custom or unknown types
-        return "'" + val.ToString()!.Replace("'", "''") + "'";
+        // Fallback for custom or unknown types: an invariant-culture string, escaped.
+        return QuoteString(Convert.ToString(val, inv) ?? string.Empty);
     }
 }

@@ -1,0 +1,217 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using SharpSeries.Encoding;
+using SharpSeries.HostServer;
+using SharpSeries.Network;
+
+namespace SharpSeries.Tests.HostServer;
+
+/// <summary>
+/// A scripted stand-in for the IBM i database host server, listening on loopback.
+/// It reads length-prefixed request packets, records them, and answers each with a
+/// reply built by <see cref="Respond"/>. Sign-on is skipped: tests attach a
+/// <see cref="TestDatabaseSession"/> straight to the listener.
+/// </summary>
+internal sealed class FakeDatabaseServer : IDisposable
+{
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly Task _serveTask;
+    private readonly object _gate = new();
+    private readonly List<byte[]> _requests = new();
+    private TcpClient? _client;
+
+    /// <summary>Blocks of rows returned by the open request, then by each fetch, in order.</summary>
+    public Queue<RowBlock> Blocks { get; } = new();
+
+    /// <summary>Columns described by the prepare reply: one INTEGER column named "N".</summary>
+    public const int RowSize = 4;
+
+    public FakeDatabaseServer()
+    {
+        _listener.Start();
+        _serveTask = Task.Run(ServeAsync);
+    }
+
+    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+    /// <summary>Snapshot of the requests received so far.</summary>
+    public List<byte[]> Requests
+    {
+        get { lock (_gate) return _requests.ToList(); }
+    }
+
+    /// <summary>ReqRep IDs of the requests received so far.</summary>
+    public List<ushort> RequestIds => Requests.Select(r => BinaryPrimitives.ReadUInt16BigEndian(r.AsSpan(18, 2))).ToList();
+
+    /// <summary>SQL text of every Prepare and Execute (0x180D) request, in order.</summary>
+    public List<string> ExecutedSql => Requests
+        .Where(r => BinaryPrimitives.ReadUInt16BigEndian(r.AsSpan(18, 2)) == 0x180D)
+        .Select(ReadExtendedSqlText)
+        .ToList();
+
+    /// <summary>Extracts the 0x3831 UTF-16 statement text from a request packet.</summary>
+    public static string ReadExtendedSqlText(byte[] packet)
+    {
+        int offset = 40;
+        while (offset + 6 <= packet.Length)
+        {
+            int ll = BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(offset, 4));
+            ushort cp = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(offset + 4, 2));
+            if (cp == 0x3831)
+            {
+                int len = BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(offset + 8, 4));
+                return System.Text.Encoding.BigEndianUnicode.GetString(packet, offset + 12, len);
+            }
+            offset += ll;
+        }
+        throw new InvalidOperationException("Packet carries no 0x3831 statement text.");
+    }
+
+    private async Task ServeAsync()
+    {
+        try
+        {
+            using var client = await _listener.AcceptTcpClientAsync();
+            _client = client;
+            var stream = client.GetStream();
+            while (true)
+            {
+                byte[] header = new byte[4];
+                if (!await ReadExactlyOrEndAsync(stream, header)) return;
+                int length = BinaryPrimitives.ReadInt32BigEndian(header);
+                byte[] packet = new byte[length];
+                header.CopyTo(packet, 0);
+                if (!await ReadExactlyOrEndAsync(stream, packet.AsMemory(4))) return;
+
+                lock (_gate) _requests.Add(packet);
+                byte[] reply = Respond(packet);
+                await stream.WriteAsync(reply);
+            }
+        }
+        catch (Exception) when (!_listener.Server.IsBound)
+        {
+            // Listener stopped during dispose.
+        }
+        catch (IOException)
+        {
+            // Client went away.
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static async Task<bool> ReadExactlyOrEndAsync(NetworkStream stream, Memory<byte> buffer)
+    {
+        int read = 0;
+        while (read < buffer.Length)
+        {
+            int r = await stream.ReadAsync(buffer.Slice(read));
+            if (r == 0) return false;
+            read += r;
+        }
+        return true;
+    }
+
+    private byte[] Respond(byte[] request)
+    {
+        ushort id = BinaryPrimitives.ReadUInt16BigEndian(request.AsSpan(18, 2));
+        switch (id)
+        {
+            case 0x180D: // Prepare and execute
+                string sql = ReadExtendedSqlText(request);
+                return sql.Contains("FAIL") ? Reply(2, -204) : Reply(0, 0);
+
+            case 0x1803: // Prepare and describe: one INTEGER column
+                return Reply(0, 0, FormatBlock());
+
+            case 0x180E: // Open, describe, fetch
+            case 0x180B: // Fetch
+                var block = Blocks.Count > 0 ? Blocks.Dequeue() : new RowBlock(Array.Empty<int>(), 1, 100);
+                return Reply(block.ErrorClass, block.ReturnCode, ResultDataBlock(block.Values));
+
+            default: // Create RPB, commit, rollback, close cursor, ...
+                return Reply(0, 0);
+        }
+    }
+
+    /// <summary>Builds a 0x2800 reply carrying an error class, return code and LL/CP blocks.</summary>
+    public static byte[] Reply(int errorClass, int returnCode, params byte[][] blocks)
+    {
+        int length = 40 + blocks.Sum(b => b.Length);
+        byte[] reply = new byte[length];
+        HostServerSessionBase.WriteHostServerEnvelope(reply, 0xE004, (uint)length, 20, 0x2800, 1);
+        BinaryPrimitives.WriteUInt16BigEndian(reply.AsSpan(34, 2), (ushort)errorClass);
+        BinaryPrimitives.WriteInt32BigEndian(reply.AsSpan(36, 4), returnCode);
+        int offset = 40;
+        foreach (var block in blocks)
+        {
+            block.CopyTo(reply, offset);
+            offset += block.Length;
+        }
+        return reply;
+    }
+
+    /// <summary>0x3805 original data format: one nullable INTEGER column named "N".</summary>
+    private static byte[] FormatBlock()
+    {
+        byte[] name = CcsidConverter.GetBytes(37, "N");
+        int dataLength = 10 + 54;
+        byte[] block = new byte[6 + dataLength];
+        BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(0, 4), block.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(4, 2), 0x3805);
+        int d = 6;
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(d + 4, 2), 1);       // field count
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(d + 6, 2), RowSize); // record size
+        int f = d + 10;
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(f, 2), 497);         // INTEGER, nullable
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(f + 2, 2), 4);       // length
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(f + 8, 2), 37);      // CCSID
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(f + 18, 2), (ushort)name.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(f + 20, 2), 37);
+        name.CopyTo(block, f + 22);
+        return block;
+    }
+
+    /// <summary>0x3806 original result data holding one INTEGER per row, no indicators.</summary>
+    private static byte[] ResultDataBlock(int[] values)
+    {
+        byte[] block = new byte[6 + 14 + values.Length * RowSize];
+        BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(0, 4), block.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(4, 2), 0x3806);
+        int d = 6;
+        BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(d + 4, 4), values.Length); // row count
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(d + 8, 2), 1);            // column count
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(d + 10, 2), 0);           // indicator size
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(d + 12, 2), RowSize);     // row size
+        for (int i = 0; i < values.Length; i++)
+            BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(d + 14 + i * RowSize, 4), values[i]);
+        return block;
+    }
+
+    public void Dispose()
+    {
+        _listener.Stop();
+        _client?.Dispose();
+        try { _serveTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+    }
+}
+
+/// <summary>A block of INTEGER rows plus the error class and return code that accompany it.</summary>
+internal sealed record RowBlock(int[] Values, int ErrorClass = 0, int ReturnCode = 0);
+
+/// <summary>
+/// A database session that skips the port mapper and sign-on and talks directly to a
+/// <see cref="FakeDatabaseServer"/>.
+/// </summary>
+internal sealed class TestDatabaseSession : HostServerConnectionManager
+{
+    public static async Task<TestDatabaseSession> AttachAsync(FakeDatabaseServer server)
+    {
+        var session = new TestDatabaseSession();
+        session._stream = new HostServerStream();
+        await session._stream.ConnectAsync("127.0.0.1", server.Port);
+        return session;
+    }
+}

@@ -118,14 +118,35 @@ public class Db2Connection : DbConnection
     /// Instead of dropping the physical connection, this returns the underlying 
     /// <see cref="HostServerConnectionManager"/> back to the <see cref="SharpSeries.Pool.ConnectionPool"/>
     /// to be reused by future connections with the same connection string.
+    /// A transaction still active at this point is rolled back first, so the next user of
+    /// the pooled session never inherits uncommitted work. If that rollback fails the
+    /// session is discarded instead of pooled.
     /// </summary>
     public override void Close()
     {
         if (_state == ConnectionState.Open && HostServerManager != null)
         {
-            // Return connection to the shared pool
-            SharpSeries.Pool.ConnectionPool.ReturnConnection(ConnectionString, HostServerManager);
+            var manager = HostServerManager;
             HostServerManager = null;
+            _activeTransaction = null;
+
+            bool reusable = true;
+            if (manager.InTransaction)
+            {
+                try
+                {
+                    manager.RollbackTransactionAsync().GetAwaiter().GetResult();
+                }
+                catch
+                {
+                    reusable = false;
+                }
+            }
+
+            if (reusable)
+                SharpSeries.Pool.ConnectionPool.ReturnConnection(ConnectionString, manager);
+            else
+                manager.Disconnect();
             
             // Update ADO.NET state and notify listeners
             _state = ConnectionState.Closed;
@@ -169,15 +190,37 @@ public class Db2Connection : DbConnection
         OnStateChange(new StateChangeEventArgs(ConnectionState.Closed, ConnectionState.Open));
     }
 
+    // The transaction currently active on this connection, if any.
+    private Db2Transaction? _activeTransaction;
+
     /// <summary>
-    /// Starts a database transaction.
+    /// Starts a database transaction. Until it is committed or rolled back, every
+    /// command on this connection runs inside it and nothing is committed automatically.
+    /// The tables it changes must be journaled, as IBM i commitment control requires.
     /// </summary>
-    /// <param name="isolationLevel">Specifies the isolation level for the transaction.</param>
+    /// <param name="isolationLevel">
+    /// Specifies the isolation level for the transaction: ReadUncommitted (*CHG),
+    /// ReadCommitted or Unspecified (*CS), RepeatableRead (*ALL), or Serializable (*RR).
+    /// </param>
     /// <returns>An object representing the new transaction.</returns>
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
     {
-        // Encapsulate DRDA transaction start logic
-        return new Db2Transaction(this, isolationLevel);
+        if (_state != ConnectionState.Open || HostServerManager == null)
+            throw new InvalidOperationException("Connection is not open.");
+        if (_activeTransaction != null || HostServerManager.InTransaction)
+            throw new InvalidOperationException("A transaction is already active on this connection.");
+
+        HostServerManager.BeginTransactionAsync(isolationLevel).GetAwaiter().GetResult();
+        return _activeTransaction = new Db2Transaction(this, isolationLevel);
+    }
+
+    /// <summary>
+    /// Called by <see cref="Db2Transaction"/> once it has committed or rolled back.
+    /// </summary>
+    internal void TransactionEnded(Db2Transaction transaction)
+    {
+        if (ReferenceEquals(_activeTransaction, transaction))
+            _activeTransaction = null;
     }
 
     /// <summary>

@@ -5,8 +5,10 @@ namespace SharpSeries.Data;
 
 /// <summary>
 /// Represents a database transaction to be made against an IBM i Db2 database.
-/// Wraps the DRDA-level commit and rollback protocols into the ADO.NET abstraction.
-/// By default, operations on Db2 Host Server are auto-committed unless specifically batched under this class.
+/// Starting one switches the server job to commitment control at the requested isolation
+/// level; every command on the connection then runs inside it, and nothing is committed
+/// until <see cref="Commit"/>. Disposing an uncommitted transaction rolls it back.
+/// Outside a transaction each statement is committed as soon as it succeeds.
 /// </summary>
 public sealed class Db2Transaction : DbTransaction
 {
@@ -16,7 +18,8 @@ public sealed class Db2Transaction : DbTransaction
 
     /// <summary>
     /// Initializes a new instance of the Db2Transaction class.
-    /// Internal constructor, accessible only via DbConnection.BeginTransaction().
+    /// Use <see cref="DbConnection.BeginTransaction()"/>, which also starts the transaction
+    /// on the server; constructing one directly does not.
     /// </summary>
     public Db2Transaction(DbConnection connection, IsolationLevel isolationLevel)
     {
@@ -27,40 +30,77 @@ public sealed class Db2Transaction : DbTransaction
     /// <summary>
     /// Gets the DbConnection object associated with the transaction, or null if the transaction is no longer valid.
     /// </summary>
-    protected override DbConnection? DbConnection => _connection;
+    protected override DbConnection? DbConnection => _completed ? null : _connection;
 
     /// <summary>
     /// Specifies the IsolationLevel for this transaction.
-    /// Note: Currently stored but not heavily enforced on the host server packets in this MVP version.
     /// </summary>
     public override IsolationLevel IsolationLevel => _isolationLevel;
 
     /// <summary>
-    /// Commits the database transaction.
-    /// Issues a DRDA Action 0x1807 to flush and persist pending SQL operations to disk.
+    /// Commits the database transaction (0x1807) and returns the connection to auto-commit.
+    /// If the commit fails the transaction stays active, so it can still be rolled back.
     /// </summary>
-    /// <exception cref="InvalidOperationException">Thrown if the transaction has already been resolved.</exception>
+    /// <exception cref="InvalidOperationException">Thrown if the transaction has already been resolved or the connection is closed.</exception>
     public override void Commit()
     {
-        if (_completed)
-            throw new InvalidOperationException("Transaction has already been committed or rolled back.");
-
-        // Block on the asynchronous network call to ensure the commit arrived and was acknowledged
-        _connection.HostServerManager?.CommitAsync().GetAwaiter().GetResult();
-        _completed = true; // Mark resolved
+        var manager = ActiveManager();
+        manager.CommitTransactionAsync().GetAwaiter().GetResult();
+        Complete();
     }
 
     /// <summary>
-    /// Rolls back a transaction from a pending state.
-    /// Issues a DRDA Action 0x1808 to reverse pending modifications and release database locks.
+    /// Rolls back a transaction from a pending state (0x1808), releasing its locks, and
+    /// returns the connection to auto-commit.
     /// </summary>
-    /// <exception cref="InvalidOperationException">Thrown if the transaction has already been resolved.</exception>
+    /// <exception cref="InvalidOperationException">Thrown if the transaction has already been resolved or the connection is closed.</exception>
     public override void Rollback()
+    {
+        var manager = ActiveManager();
+        try
+        {
+            manager.RollbackTransactionAsync().GetAwaiter().GetResult();
+        }
+        finally
+        {
+            Complete();
+        }
+    }
+
+    /// <summary>
+    /// Rolls back the transaction if it was neither committed nor rolled back.
+    /// </summary>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_completed)
+        {
+            try
+            {
+                if (_connection.HostServerManager?.InTransaction == true)
+                    Rollback();
+            }
+            catch
+            {
+                // Dispose must not throw; closing the connection retries the rollback.
+            }
+        }
+        base.Dispose(disposing);
+    }
+
+    private SharpSeries.HostServer.HostServerConnectionManager ActiveManager()
     {
         if (_completed)
             throw new InvalidOperationException("Transaction has already been committed or rolled back.");
 
-        _connection.HostServerManager?.RollbackAsync().GetAwaiter().GetResult();
-        _completed = true; // Mark resolved
+        var manager = _connection.HostServerManager;
+        if (manager == null || !manager.InTransaction)
+            throw new InvalidOperationException("The transaction is no longer active: its connection was closed.");
+        return manager;
+    }
+
+    private void Complete()
+    {
+        _completed = true;
+        _connection.TransactionEnded(this);
     }
 }

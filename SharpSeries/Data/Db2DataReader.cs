@@ -16,21 +16,25 @@ public class Db2DataReader : DbDataReader
     private QueryResult _result;
     private int _currentIndex = -1; // Pointer to the current row in the result set
     
-    // Components required to track and close the server-side cursor
+    // Components required to fetch further blocks and close the server-side cursor
     private readonly HostServerConnectionManager? _manager;
     private readonly string? _cursorName;
+    private bool? _hasRows;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="Db2DataReader"/> class using the decoded query results.
     /// </summary>
-    /// <param name="result">The structured result object containing column definitions and raw row data.</param>
-    /// <param name="manager">The host server connection manager used to communicate with the database.</param>
-    /// <param name="cursorName">The name of the cursor on the server. Required to clean up server resources upon closing.</param>
+    /// <param name="result">The structured result object containing column definitions and the first block of rows.</param>
+    /// <param name="manager">
+    /// The host server connection manager used to fetch further blocks and close the cursor.
+    /// Without it, the reader returns only the rows already in <paramref name="result"/>.
+    /// </param>
+    /// <param name="cursorName">The name of the cursor on the server. Defaults to <see cref="QueryResult.CursorName"/>.</param>
     public Db2DataReader(QueryResult result, HostServerConnectionManager? manager = null, string? cursorName = null)
     {
         _result = result ?? new QueryResult();
         _manager = manager;
-        _cursorName = cursorName;
+        _cursorName = cursorName ?? _result.CursorName;
     }
 
     /// <summary>
@@ -55,8 +59,27 @@ public class Db2DataReader : DbDataReader
 
     /// <summary>
     /// Gets a value that indicates whether this <see cref="Db2DataReader"/> contains one or more rows.
+    /// If the first block came back empty but more may follow, this fetches the next block.
     /// </summary>
-    public override bool HasRows => _result.Rows.Count > 0;
+    public override bool HasRows
+    {
+        get
+        {
+            if (_hasRows is bool known) return known;
+            if (_currentIndex >= 0 || _result.Rows.Count > 0)
+                return (_hasRows = true).Value;
+
+            // Nothing read yet and nothing buffered: look ahead without consuming a row.
+            while (CanFetch && !_result.IsLastBlock)
+            {
+                if (_manager!.FetchNextBlockAsync(_result).GetAwaiter().GetResult())
+                    break;
+            }
+            return (_hasRows = _result.Rows.Count > 0).Value;
+        }
+    }
+
+    private bool CanFetch => _manager != null && !_isClosed;
 
     /// <summary>
     /// Releases the managed resources used by the <see cref="Db2DataReader"/> and optionally releases the unmanaged resources.
@@ -70,39 +93,72 @@ public class Db2DataReader : DbDataReader
     /// <summary>
     /// Closes the <see cref="Db2DataReader"/> object.
     /// This also attempts to close the server-side cursor over the DRDA network link.
+    /// Outside a transaction it then commits, releasing the read locks; inside a
+    /// transaction it leaves the unit of work alone.
     /// </summary>
     public override void Close()
     {
         if (_isClosed) return;
-        
+        _isClosed = true;
+
         // If we have an active cursor and connection, tell the server we're done
-        if (_manager != null && _cursorName != null)
+        if (_manager != null)
         {
             try
             {
-                // Synchronously close the cursor and commit to free up locks/resources
-                _manager.CloseCursorAsync(_cursorName).GetAwaiter().GetResult();
-                _manager.CommitAsync().GetAwaiter().GetResult();
+                if (_cursorName != null && !_result.CursorClosedByServer)
+                {
+                    if (_result.RpbId > 0)
+                        _manager.CloseCursorAsync(_cursorName, _result.RpbId).GetAwaiter().GetResult();
+                    else
+                        _manager.CloseCursorAsync(_cursorName).GetAwaiter().GetResult();
+                }
+
+                if (!_manager.InTransaction)
+                    _manager.CommitAsync().GetAwaiter().GetResult();
             }
-            catch 
-            { 
+            catch
+            {
                 // Swallow errors on close to prevent crashing the caller if the network dropped
             }
         }
-        _isClosed = true;
     }
 
     /// <summary>
-    /// Advances the <see cref="Db2DataReader"/> to the next record.
+    /// Advances the <see cref="Db2DataReader"/> to the next record, fetching the next
+    /// block from the server when the buffered rows run out.
     /// </summary>
     /// <returns>True if there are more rows; otherwise false.</returns>
-    public override bool Read()
+    public override bool Read() => ReadCoreAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>
+    /// Asynchronously advances the reader to the next record, fetching the next block
+    /// from the server when the buffered rows run out.
+    /// </summary>
+    public override Task<bool> ReadAsync(CancellationToken cancellationToken) => ReadCoreAsync(cancellationToken);
+
+    private async Task<bool> ReadCoreAsync(CancellationToken cancellationToken)
     {
+        if (_isClosed)
+            throw new InvalidOperationException("The data reader is closed.");
+
         if (_currentIndex + 1 < _result.Rows.Count)
         {
             _currentIndex++;
             return true;
         }
+
+        // Buffered rows are used up: fetch until a block has rows or the server says it is done.
+        while (CanFetch && !_result.IsLastBlock)
+        {
+            if (await _manager!.FetchNextBlockAsync(_result, cancellationToken))
+            {
+                _currentIndex = 0;
+                return true;
+            }
+        }
+
+        _currentIndex = _result.Rows.Count; // Past the end: no current row
         return false;
     }
 

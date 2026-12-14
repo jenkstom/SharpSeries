@@ -302,59 +302,62 @@ public abstract class HostServerSessionBase
     /// </summary>
     protected async Task<byte[]?> ReceiveReplyWithBodyAsync(ushort expectedReplyCodePoint, CancellationToken cancellationToken)
     {
-        byte[] buffer = new byte[1048576]; // Generous 1MB buffer: result sets and queue entries can reach ~64KB.
         try
         {
             Db2Logger.Trace($"[{GetType().Name}] Waiting for reply, expecting ReqRep ID 0x{expectedReplyCodePoint:X4}...");
             if (_stream == null) return null;
 
-            int bytesRead = 0;
-            // Packet boundary framing logic: First 4 bytes explicitly dictate the entire payload length.
-            while (bytesRead < 4)
-            {
-                int r = await _stream.ReadAsync(buffer.AsMemory(bytesRead, 4 - bytesRead), cancellationToken);
-                if (r == 0) break; // Stream ended
-                bytesRead += r;
-            }
-
-            // Loop again until we receive the absolute number of bytes declared in the header
-            // (TCP doesn't guarantee full packet delivery in single read)
-            if (bytesRead >= 4)
-            {
-                int totalLength = BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(0, 4));
-                while (bytesRead < totalLength)
-                {
-                    int r = await _stream.ReadAsync(buffer.AsMemory(bytesRead, totalLength - bytesRead), cancellationToken);
-                    if (r == 0) break;
-                    bytesRead += r;
-                }
-            }
-
-            if (bytesRead > 0)
-            {
-                Db2Logger.Trace($"[{GetType().Name}] Received {bytesRead} bytes from server.");
-
-                if (bytesRead >= 20)
-                {
-                    ushort repId = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(18, 2));
-                    Db2Logger.Debug($"[{GetType().Name}] Reply ReqRep parsed: 0x{repId:X4}");
-
-                    var result = new byte[bytesRead];
-                    Array.Copy(buffer, result, bytesRead);
-                    return result;
-                }
-            }
-            else
+            // Packet boundary framing logic: First 4 bytes explicitly dictate the entire packet length.
+            byte[] header = new byte[4];
+            int bytesRead = await ReadFullyAsync(header, 0, 4, cancellationToken);
+            if (bytesRead == 0)
             {
                 Db2Logger.Warn($"[{GetType().Name}] Received 0 bytes (connection closed by server?)");
+                return null;
             }
+            if (bytesRead < 4)
+                throw new IOException("Host Server closed the connection in the middle of a reply header.");
+
+            int totalLength = BinaryPrimitives.ReadInt32BigEndian(header);
+            if (totalLength < 20 || totalLength > MaxReplyLength)
+                throw new InvalidDataException($"Host Server reply declares an invalid length of {totalLength} bytes.");
+
+            // Allocate exactly what the header declares (fetch blocks can be large),
+            // then loop until it is all here: TCP may deliver it in pieces.
+            byte[] result = new byte[totalLength];
+            header.CopyTo(result, 0);
+            bytesRead = 4 + await ReadFullyAsync(result, 4, totalLength - 4, cancellationToken);
+            if (bytesRead < totalLength)
+                throw new IOException($"Host Server closed the connection after {bytesRead} of {totalLength} reply bytes.");
+
+            ushort repId = BinaryPrimitives.ReadUInt16BigEndian(result.AsSpan(18, 2));
+            Db2Logger.Debug($"[{GetType().Name}] Received {totalLength} bytes, ReqRep ID 0x{repId:X4}");
+            return result;
         }
         catch (Exception ex)
         {
             Db2Logger.Error($"[{GetType().Name}] Error receiving reply: {ex.Message}");
             throw;
         }
-        return null;
+    }
+
+    /// <summary>Largest reply accepted from the server: guards against a corrupt length field.</summary>
+    private const int MaxReplyLength = 256 * 1024 * 1024;
+
+    /// <summary>
+    /// Reads until <paramref name="count"/> bytes have arrived or the stream ends.
+    /// Returns the number of bytes read.
+    /// </summary>
+    private async Task<int> ReadFullyAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        int total = 0;
+        while (total < count)
+        {
+            int r = await _stream!.ReadAsync(buffer.AsMemory(offset + total, count - total), cancellationToken);
+            if (r == 0) break; // Stream ended
+            total += r;
+        }
+        return total;
     }
 
     /// <summary>

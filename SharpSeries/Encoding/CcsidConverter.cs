@@ -22,7 +22,10 @@ public static class CcsidConverter
         {
             try
             {
-                return System.Text.Encoding.GetEncoding(id);
+                // Replacement (not best-fit) fallback: an unmappable character becomes the
+                // code page's substitution character instead of a "similar" character.
+                // Best-fit can turn harmless text into syntax, e.g. U+FF07 into an apostrophe.
+                return System.Text.Encoding.GetEncoding(id, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
             }
             catch (NotSupportedException)
             {
