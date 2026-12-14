@@ -25,7 +25,7 @@ public class DatabaseRequestGoldenTests
             new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
             new byte[] { 0x00, 0x14 },               // template length 20
             new byte[] { 0x18, 0x0B },               // ReqRep ID: fetch
-            new byte[] { 0x84, 0x00, 0x00, 0x00 },   // ORS: return data | result data
+            new byte[] { 0xF6, 0x00, 0x00, 0x00 },   // ORS: return data, message ID, first/second-level text, result data, SQLCA
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // reserved
             new byte[] { 0x00, 0x01 },               // return ORS handle
             new byte[] { 0x00, 0x01 },               // fill ORS handle
@@ -128,10 +128,9 @@ public class DatabaseRequestGoldenTests
     }
 
     [Fact]
-    public void ConnectSetsIsoDatesSuperExtendedFormatsAndClientSupport()
+    public void ConnectSetsIsoDatesSuperExtendedFormatsLobThresholdAndNaming()
     {
         byte[] buffer = HostServerConnectionManager.WriteConnectAttributes(ConnectOptions.Default);
-        Assert.Equal(HostServerConnectionManager.ConnectAttributesPacketLength, buffer.Length);
 
         byte[] expected = Concat(
             new byte[] { 0x00, 0x00, 0x00, 0x51 },   // total length 81
@@ -139,16 +138,46 @@ public class DatabaseRequestGoldenTests
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
             new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
             new byte[] { 0x00, 0x14, 0x1F, 0x80 },   // template length 20, ReqRep ID: set SQL attributes
-            new byte[] { 0x81, 0x00, 0x00, 0x00 },   // ORS: return data, server attributes
-            new byte[12],                            // reserved, handles: connection level
+            new byte[] { 0xE1, 0x00, 0x00, 0x00 },   // ORS: return data, message ID, first-level text, server attributes
+            new byte[] { 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 }, // reserved, return/fill ORS handles 1
             new byte[] { 0x00, 0x00, 0x00, 0x05 },   // descriptor handle, parameter count 5
             new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x07, 0x00, 0x05 },  // date format: ISO
             new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x09, 0x00, 0x02 },  // time format: ISO
             new byte[] { 0x00, 0x00, 0x00, 0x07, 0x38, 0x21, 0xF2 },        // super extended data formats
-            new byte[] { 0x00, 0x00, 0x00, 0x0A, 0x38, 0x25, 0xF6, 0x00, 0x00, 0x00 }, // client support information
+            new byte[] { 0x00, 0x00, 0x00, 0x0A, 0x38, 0x22, 0x00, 0xF0, 0x00, 0x00 }, // LOB threshold 15728640
             new byte[] { 0x00, 0x00, 0x00, 0x08, 0x38, 0x0C, 0x00, 0x00 }); // naming: SQL
 
         Assert.Equal(expected, buffer);
+    }
+
+    [Fact]
+    public void ReadOnlyConnectRunsUnderCommitmentControl()
+    {
+        byte[] buffer = HostServerConnectionManager.WriteConnectAttributes(new ConnectOptions { ReadOnly = true });
+        Assert.Contains((ushort)0x380E, CodePoints(buffer, buffer.Length));
+        Assert.Equal(new byte[] { 0x00, 0x02 }, buffer[^2..]); // *CS
+    }
+
+    [Fact]
+    public void ClientSupportFollowsTheServerRelease()
+    {
+        Assert.Equal(0xF6000000u, HostServerConnectionManager.ClientSupportFor("V7R5M0"));
+        Assert.Equal(0xF6000000u, HostServerConnectionManager.ClientSupportFor("V7R6M0"));
+        Assert.Equal(0xF2000000u, HostServerConnectionManager.ClientSupportFor("V7R4M0"));
+        Assert.Equal(0xF2000000u, HostServerConnectionManager.ClientSupportFor("V7R1M0"));
+        Assert.Equal(0xE0000000u, HostServerConnectionManager.ClientSupportFor("V6R1M0"));
+        Assert.Equal(0xC0000000u, HostServerConnectionManager.ClientSupportFor("V5R3M0"));
+        Assert.Equal(0x80000000u, HostServerConnectionManager.ClientSupportFor("V5R2M0"));
+        Assert.Null(HostServerConnectionManager.ClientSupportFor(null));
+        Assert.Null(HostServerConnectionManager.ClientSupportFor("garbage"));
+    }
+
+    [Fact]
+    public void ClientSupportRequestCarriesOnlyThatAttribute()
+    {
+        byte[] buffer = HostServerConnectionManager.WriteClientSupport(0xF2000000);
+        Assert.Equal(new ushort[] { 0x3825 }, CodePoints(buffer, buffer.Length));
+        Assert.Equal(new byte[] { 0xF2, 0x00, 0x00, 0x00 }, buffer[^4..]);
     }
 
     /// <summary>Code points of the LL/CP parameters following the 40-byte header and template.</summary>
@@ -181,7 +210,7 @@ public class DatabaseRequestGoldenTests
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
             new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
             new byte[] { 0x00, 0x14, 0x1D, 0x00 },   // template length 20, ReqRep ID: create RPB
-            new byte[] { 0x80, 0x00, 0x00, 0x00 },   // ORS: return data
+            new byte[] { 0xE0, 0x00, 0x00, 0x00 },   // ORS: return data, message ID, first-level text
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // reserved
             new byte[] { 0x00, 0x01, 0x00, 0x01 },   // return / fill ORS handles
             new byte[] { 0x00, 0x00, 0x00, 0x03 },   // based-on ORS handle, RPB handle
@@ -229,7 +258,7 @@ public class DatabaseRequestGoldenTests
 
         Assert.Equal(packet.Length, BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(0, 4)));
         Assert.Equal(7, BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(38, 2)));
-        Assert.Equal(new ushort[] { 0x3807, 0x3809, 0x3821, 0x3825, 0x380C, 0x380F, 0x3826 }, CodePoints(packet, packet.Length));
+        Assert.Equal(new ushort[] { 0x3807, 0x3809, 0x3821, 0x3822, 0x380C, 0x380F, 0x3826 }, CodePoints(packet, packet.Length));
         Assert.Equal(new byte[] { 0x00, 0x01 }, packet.AsSpan(79, 2).ToArray()); // naming: system
 
         byte[] schema = Concat(

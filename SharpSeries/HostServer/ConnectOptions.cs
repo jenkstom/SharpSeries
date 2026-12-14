@@ -13,7 +13,34 @@ public sealed record ConnectOptions(bool SystemNaming = false, string? DefaultSc
 {
     /// <summary>SQL naming, server default schema, system database.</summary>
     public static ConnectOptions Default { get; } = new();
+
+    /// <summary>
+    /// LOB values up to this many bytes arrive inline with their row; larger ones arrive as
+    /// locators, read when the value is asked for. 0 to 15728640 (the default and maximum).
+    /// </summary>
+    public int LobThreshold { get; init; } = HostServerConnectionManager.MaxLobThreshold;
+
+    /// <summary>The SQL package for extended dynamic support, or null for none.</summary>
+    internal SqlPackage? Package { get; init; }
+
+    /// <summary>With a package: also keep SELECT statements without parameter markers in it.</summary>
+    public bool PackageCriteriaSelect { get; init; }
+
+    /// <summary>
+    /// Run the session under commitment control (*CS) from the start, so a read-only
+    /// connection can roll back anything a function called by a query changed.
+    /// </summary>
+    public bool ReadOnly { get; init; }
+
+    /// <summary>Whether communication with the server is encrypted with TLS; null for none.</summary>
+    public TlsOptions? Tls { get; init; }
 }
+
+/// <summary>How to secure a host server connection with TLS.</summary>
+/// <param name="TrustServerCertificate">Accept any server certificate, for test systems with
+/// self-signed certificates. Encrypts but does not authenticate the server.</param>
+/// <param name="TargetHost">The name expected on the server certificate; null for the server name.</param>
+public sealed record TlsOptions(bool TrustServerCertificate = false, string? TargetHost = null);
 
 /// <summary>
 /// What the database host server reports about itself at connect.

@@ -17,7 +17,15 @@ public class HostServerStream : IDisposable
         _stream = Stream.Null;
     }
 
-    public async Task ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+    public Task ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+        => ConnectAsync(host, port, tls: null, cancellationToken);
+
+    /// <summary>
+    /// Opens the TCP connection and, with <paramref name="tls"/>, negotiates TLS over it
+    /// (the host servers' secure ports, 9470-9476). The server certificate is checked
+    /// against the host name unless <see cref="SharpSeries.HostServer.TlsOptions.TrustServerCertificate"/> is set.
+    /// </summary>
+    public async Task ConnectAsync(string host, int port, SharpSeries.HostServer.TlsOptions? tls, CancellationToken cancellationToken = default)
     {
         _host = host;
         _port = port;
@@ -30,7 +38,35 @@ public class HostServerStream : IDisposable
         {
             Db2Logger.Trace($"[{nameof(HostServerStream)}] Physical TCP connection established to {_client.Client.RemoteEndPoint}");
         }
+
+        if (tls != null)
+        {
+            var ssl = new System.Net.Security.SslStream(_stream, leaveInnerStreamOpen: false);
+            var options = new System.Net.Security.SslClientAuthenticationOptions
+            {
+                TargetHost = tls.TargetHost ?? host,
+                EnabledSslProtocols = System.Security.Authentication.SslProtocols.None, // the operating system's choice: TLS 1.2 or 1.3
+            };
+            if (tls.TrustServerCertificate)
+                options.RemoteCertificateValidationCallback = (_, _, _, _) => true;
+            try
+            {
+                await ssl.AuthenticateAsClientAsync(options, cancellationToken).ConfigureAwait(false);
+            }
+            catch (System.Security.Authentication.AuthenticationException ex)
+            {
+                ssl.Dispose();
+                throw new System.Security.Authentication.AuthenticationException(
+                    $"TLS negotiation with {host}:{port} failed: {ex.Message}" +
+                    (tls.TrustServerCertificate ? "" : " If the server uses a self-signed or private CA certificate, trust that CA on this machine, or set TrustServerCertificate=true for a test system."), ex);
+            }
+            _stream = ssl;
+            Db2Logger.Debug($"[{nameof(HostServerStream)}] TLS established with {host}:{port} ({ssl.SslProtocol}, {ssl.NegotiatedCipherSuite}).");
+        }
     }
+
+    /// <summary>True when the connection is encrypted with TLS.</summary>
+    public bool IsEncrypted => _stream is System.Net.Security.SslStream { IsEncrypted: true };
 
     /// <summary>
     /// Writes a packet. Its bytes are logged at Trace only when

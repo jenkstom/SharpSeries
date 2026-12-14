@@ -14,7 +14,12 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **Full ADO.NET implementation** — `DbConnection`, `DbCommand`, `DbDataReader`, `DbTransaction`, `DbParameter`
 - **Host server protocol** — talks to the IBM i database host server (QZDASOINIT) directly, with sign-on, server-side cancel and the server mapper
 - **IBM i data queues** — write, read (destructive), and peek `*DTAQ` entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
-- **Connection pooling** — built-in connection pool for high-throughput workloads
+- **Server-side parameter binding** — `?` markers bound on the server, with output, input/output and return-value parameters for stored procedures
+- **Detailed errors** — `Db2Exception` with SQLSTATE, SQLCODE, message ID and the server's message text
+- **All the data types** — including BLOB, CLOB, DBCLOB and XML (inline or through locators) and DECIMAL/DECFLOAT values beyond .NET `decimal` (`Db2Decimal`)
+- **TLS** — encrypted connections on the host servers' secure ports
+- **Connection pooling** — built-in connection pool for high-throughput workloads; sessions whose state a statement changed are not reused
+- **Extended dynamic** — optional SQL package support, as in JTOpen
 - **Transaction support** — explicit commit/rollback with automatic auto-commit for standalone statements
 - **EBCDIC/CCSID support** — configurable character set conversion for international IBM i systems
 - **SQL & System naming** — supports both `SCHEMA.TABLE` and `LIBRARY/FILE` naming conventions
@@ -52,7 +57,9 @@ while (await reader.ReadAsync())
 
 ```csharp
 using var cmd = connection.CreateCommand();
-cmd.CommandText = "UPDATE MYLIB.CUSTOMERS SET STATUS = 'ACTIVE' WHERE ID = 123";
+cmd.CommandText = "UPDATE MYLIB.CUSTOMERS SET STATUS = ? WHERE ID = ?";
+cmd.Parameters.Add(new Db2Parameter { Value = "ACTIVE" });
+cmd.Parameters.Add(new Db2Parameter { Value = 123 });
 int rows = cmd.ExecuteNonQuery();
 ```
 
@@ -128,6 +135,12 @@ Queues must already exist on the system (create them with `CRTDTAQ`). A read wit
 | **Default Schema** | Schema for unqualified names              | *(server default)* |
 | **CCSID**   | Data queue text encoding (SQL needs none)        | `37` (US English)|
 | **Read Only** | `true` to prevent write operations              | `false`          |
+| **Encrypt** | `true` for TLS (ports 9471/9472)                 | `false`          |
+| **LOB Threshold** | LOB bytes sent inline with a row           | `15728640`       |
+| **Extended Dynamic** | Use an SQL package (`Package`, `Package Library`) | `false` |
+
+The [User Guide](USERGUIDE.md#connection-strings) lists every key, including pooling,
+timeouts, `TrustServerCertificate` and `Cancel Ends Job`.
 
 ```text
 Server=192.168.1.100;User ID=MYUSER;Password=MYPASS;Naming=SQL;
@@ -157,7 +170,7 @@ SharpSeries/
 ├── Network/           # Network stream handling
 ├── Security/          # DES password encryption
 ├── Encoding/          # CCSID/EBCDIC conversion
-├── Types/             # Db2 type converters (DateTime, Decimal, String)
+├── Types/             # Db2 type converters (DateTime, Decimal, DECFLOAT, Db2Decimal)
 ├── Pool/              # Connection pooling
 └── Logging/           # Built-in diagnostics logger
 ```
@@ -176,7 +189,7 @@ Db2Logger.LogAction = (level, message) => Console.WriteLine($"[{level}] {message
 ## Requirements
 
 - **.NET 10.0+**
-- **IBM i** system with host servers accessible (port 449 for the server mapper; typically port 8471 for the database host server and 8474 for the data queue host server)
+- **IBM i** system with host servers accessible (port 449 for the server mapper; typically port 8471 for the database host server and 8472 for the data queue host server)
 
 ## Documentation
 
@@ -190,6 +203,9 @@ Four sample applications are included:
 - **SampleIseriesWriter** — demonstrates CREATE TABLE → INSERT → SELECT → DROP TABLE
 - **SampleDataQueueWriter** — writes entries to a FIFO and a keyed data queue
 - **SampleDataQueueReader** — reads and peeks entries, showing sender information and attributes
+
+`SharpSeries.LiveTests` checks the driver against a real IBM i (parameters, LOBs, errors,
+pooling, cancel, TLS, packages, data queues); see its [README](SharpSeries.LiveTests/README.md).
 
 Both pairs use a `.env` file for credentials:
 

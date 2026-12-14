@@ -95,6 +95,16 @@ public abstract class HostServerSessionBase
     public int Port { get; set; }
 
     /// <summary>
+    /// TLS settings, or null for an unencrypted connection. With TLS the Server Mapper is
+    /// asked for the service's secure port ("as-database-s", ...), falling back to the
+    /// standard secure port (the plain port + 1000, e.g. 9471). Set before connecting.
+    /// </summary>
+    public TlsOptions? Tls { get; set; }
+
+    /// <summary>True when the session's connection is encrypted.</summary>
+    public bool IsEncrypted => _stream?.IsEncrypted == true;
+
+    /// <summary>
     /// Builds the Server Mapper request for a service: the plain ASCII service name.
     /// The mapper replies with '+' (0x2B) followed by the 4-byte big-endian port number.
     /// See JTOpen AS400PortMapDS / JTOpenLite PortMapper.
@@ -113,15 +123,16 @@ public abstract class HostServerSessionBase
 
         // 1. Port: the one given, or ask the Server Mapper (port 449), which knows where
         // each host server listens.
+        string service = Tls != null ? ServiceName + "-s" : ServiceName;
         int port = Port > 0
             ? Port
-            : await ResolveServicePortAsync(host, ServiceName, FallbackPort, cancellationToken).ConfigureAwait(false);
+            : await ResolveServicePortAsync(host, service, Tls != null ? FallbackPort + 1000 : FallbackPort, cancellationToken).ConfigureAwait(false);
 
-        Db2Logger.Info($"[{GetType().Name}] Connecting to {ServiceName} on port {port}{(Port > 0 ? " (from the connection string)" : "")}");
+        Db2Logger.Info($"[{GetType().Name}] Connecting to {service} on port {port}{(Port > 0 ? " (from the connection string)" : "")}{(Tls != null ? " with TLS" : "")}");
 
-        // 2. Physical TCP Connection
+        // 2. Physical TCP Connection (TLS-wrapped when asked)
         _stream = new HostServerStream();
-        await _stream.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+        await _stream.ConnectAsync(host, port, Tls, cancellationToken).ConfigureAwait(false);
 
         // 3. Handshake Step 1: Exchange Random Seeds
         // Both the client and server generate 8-byte random seeds.
@@ -401,7 +412,11 @@ public abstract class HostServerSessionBase
             // The reply was not consumed cleanly: whatever arrives next cannot be matched
             // to a request, so this session must not be used again.
             IsBroken = true;
-            Db2Logger.Error($"[{GetType().Name}] Error receiving reply: {ex.Message}");
+            // A cancelled wait is the caller's choice (a timeout or a cancel), not a fault.
+            if (ex is OperationCanceledException)
+                Db2Logger.Debug($"[{GetType().Name}] Stopped waiting for a reply: the operation was cancelled.");
+            else
+                Db2Logger.Error($"[{GetType().Name}] Error receiving reply: {ex.Message}");
             throw;
         }
     }
@@ -442,7 +457,12 @@ public abstract class HostServerSessionBase
     /// caller using the session at the same time gets an exception here instead of
     /// receiving someone else's reply.
     /// </summary>
-    protected async Task SendPacketAsync(Memory<byte> packet, CancellationToken cancellationToken, bool redact = false)
+    /// <remarks>
+    /// With <paramref name="expectReply"/> false the request is one the server does not
+    /// answer (its ORS bitmap asks for nothing, as for Change Descriptor), so no reply is
+    /// awaited and the next request may follow at once.
+    /// </remarks>
+    protected async Task SendPacketAsync(Memory<byte> packet, CancellationToken cancellationToken, bool redact = false, bool expectReply = true)
     {
         if (_stream == null) throw new InvalidOperationException("Session is not connected.");
         if (IsBroken) throw new InvalidOperationException("The connection to the Host Server is broken and cannot be used.");
@@ -460,6 +480,9 @@ public abstract class HostServerSessionBase
             IsBroken = true;
             throw;
         }
+
+        if (!expectReply)
+            Volatile.Write(ref _replyPending, 0);
     }
 
     /// <summary>

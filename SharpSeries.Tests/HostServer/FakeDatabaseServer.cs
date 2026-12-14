@@ -50,11 +50,48 @@ internal sealed class FakeDatabaseServer : IDisposable
     /// <summary>ReqRep IDs of the requests received so far.</summary>
     public List<ushort> RequestIds => Requests.Select(r => BinaryPrimitives.ReadUInt16BigEndian(r.AsSpan(18, 2))).ToList();
 
-    /// <summary>SQL text of every Prepare and Execute (0x180D) request, in order.</summary>
-    public List<string> ExecutedSql => Requests
-        .Where(r => BinaryPrimitives.ReadUInt16BigEndian(r.AsSpan(18, 2)) == 0x180D)
-        .Select(ReadExtendedSqlText)
+    /// <summary>
+    /// SQL text of every statement executed, in order: Prepare and Execute (0x180D)
+    /// requests, and prepares (0x1803) whose statement an Execute (0x1805) then ran.
+    /// </summary>
+    public List<string> ExecutedSql
+    {
+        get
+        {
+            var executed = new List<string>();
+            var prepared = new Dictionary<ushort, string>();
+            foreach (var r in Requests)
+            {
+                ushort id = BinaryPrimitives.ReadUInt16BigEndian(r.AsSpan(18, 2));
+                ushort rpb = BinaryPrimitives.ReadUInt16BigEndian(r.AsSpan(34, 2));
+                if (id == 0x180D) executed.Add(ReadExtendedSqlText(r));
+                else if (id == 0x1803) prepared[rpb] = ReadExtendedSqlText(r);
+                else if (id == 0x1805 && prepared.TryGetValue(rpb, out var sql)) executed.Add(sql);
+            }
+            return executed;
+        }
+    }
+
+    /// <summary>The parameter marker data (0x381F) of every Execute or Open request, in order.</summary>
+    public List<byte[]> ParameterData => Requests
+        .Select(r => Parameter(r, 0x381F))
+        .Where(d => d != null)
+        .Select(d => d!)
         .ToList();
+
+    /// <summary>The data of the first parameter <paramref name="codePoint"/> in a request, or null.</summary>
+    public static byte[]? Parameter(byte[] packet, ushort codePoint)
+    {
+        int offset = 40;
+        while (offset + 6 <= packet.Length)
+        {
+            int ll = BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(offset, 4));
+            if (BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(offset + 4, 2)) == codePoint)
+                return packet.AsSpan(offset + 6, ll - 6).ToArray();
+            offset += ll;
+        }
+        return null;
+    }
 
     /// <summary>Extracts the 0x3831 UTF-16 statement text from a request packet.</summary>
     public static string ReadExtendedSqlText(byte[] packet)
@@ -91,7 +128,8 @@ internal sealed class FakeDatabaseServer : IDisposable
                 if (!await ReadExactlyOrEndAsync(stream, packet.AsMemory(4))) return;
 
                 lock (_gate) _requests.Add(packet);
-                byte[] reply = Respond(packet);
+                byte[]? reply = Respond(packet);
+                if (reply == null) continue; // a request the server does not answer
                 if (NextReplyIdOverride is ushort replyId)
                 {
                     BinaryPrimitives.WriteUInt16BigEndian(reply.AsSpan(18, 2), replyId);
@@ -127,7 +165,7 @@ internal sealed class FakeDatabaseServer : IDisposable
         return true;
     }
 
-    private byte[] Respond(byte[] request)
+    private byte[]? Respond(byte[] request)
     {
         ushort id = BinaryPrimitives.ReadUInt16BigEndian(request.AsSpan(18, 2));
         switch (id)
@@ -135,6 +173,12 @@ internal sealed class FakeDatabaseServer : IDisposable
             case 0x180D: // Prepare and execute
                 string sql = ReadExtendedSqlText(request);
                 return sql.Contains("FAIL") ? Reply(2, -204) : Reply(0, 0);
+
+            case 0x1E00: // Change descriptor: sent without asking for a reply
+                return null;
+
+            case 0x1805: // Execute a prepared statement
+                return Reply(0, 0);
 
             case 0x1803: // Prepare and describe: one INTEGER column
                 return ReadExtendedSqlText(request).Contains("FAIL") ? Reply(2, -204) : Reply(0, 0, FormatBlock());

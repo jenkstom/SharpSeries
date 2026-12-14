@@ -42,7 +42,8 @@ public static class ConnectionPool
     public static async Task<HostServerConnectionManager> CreateAsync(string host, int port, string user, string password, CancellationToken cancellationToken,
         ConnectOptions? connectOptions = null)
     {
-        var newConnection = new HostServerConnectionManager { Options = connectOptions ?? ConnectOptions.Default };
+        var options = connectOptions ?? ConnectOptions.Default;
+        var newConnection = new HostServerConnectionManager { Options = options, Tls = options.Tls };
         try
         {
             await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, cancellationToken).ConfigureAwait(false);

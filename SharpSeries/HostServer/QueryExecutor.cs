@@ -21,77 +21,43 @@ namespace SharpSeries.HostServer
     /// </summary>
     public static class QueryExecutor
     {
+        /// <summary>Statement types for 0x3812 (JTOpen JDSQLStatement.TYPE_*).</summary>
+        public const short StatementTypeOther = 1, StatementTypeSelect = 2, StatementTypeCall = 3;
+
+        // Copies a built request into a caller's buffer (the static writers below predate DbRequest).
+        private static void CopyTo(DbRequest request, Memory<byte> buffer, out int length)
+        {
+            byte[] packet = request.ToArray();
+            packet.CopyTo(buffer);
+            length = packet.Length;
+        }
+
         /// <summary>
         /// Formats a "Prepare and Describe" (0x1803) packet.
         /// This asks the database to compile a SQL statement and return its column definitions without executing it.
         /// </summary>
         public static void WritePrepareRequest(Memory<byte> buffer, int rpbId, string sql, string statementName, out int length)
+            => CopyTo(PrepareRequest(rpbId, sql, statementName, StatementTypeSelect, describeParameters: false), buffer, out length);
+
+        /// <summary>
+        /// Builds a Prepare and Describe (0x1803) request: statement name, UTF-16 text,
+        /// statement type, describe option, read-only open attributes and extended column
+        /// descriptors (base table, schema and column, label, key flags). With
+        /// <paramref name="describeParameters"/> the reply also describes the parameter
+        /// markers (0x3813). No SQL package (0x3801/0x3804) unless one is named: see
+        /// <see cref="WriteCreateRpb"/>.
+        /// </summary>
+        internal static DbRequest PrepareRequest(int rpbId, string sql, string statementName, short statementType, bool describeParameters, bool readOnly = true)
         {
-            var sqlBytes = System.Text.Encoding.BigEndianUnicode.GetBytes(sql);
-            int extSqlLL = 12 + sqlBytes.Length;
-            
-            var stmtNameBytes = CcsidConverter.GetBytes(37, statementName.PadRight(10, ' ').Substring(0, 10));
-            int stmtNameLL = 10 + stmtNameBytes.Length;
-
-            // No SQL package (0x3801/0x3804): see WriteCreateRpb.
-            int parms = 6;
-            length = 40 + stmtNameLL + extSqlLL + 8 + 7 + 7 + 7;
-            
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
-            buffer.Span[4] = 0; buffer.Span[5] = 0;
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(6, 2), 0xE004);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(8, 4), 0);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(12, 4), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(16, 2), 20);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(18, 2), 0x1803);
-            
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(20, 4), 0x88020000); 
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(24, 4), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(28, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(30, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(32, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(34, 2), (ushort)rpbId);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(36, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(38, 2), (ushort)parms);
-            
-            int offset = 40;
-            
-            // P1: 0x3806 Statement Name (EBCDIC 37)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)stmtNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3806);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)stmtNameBytes.Length);
-            stmtNameBytes.CopyTo(buffer.Span.Slice(offset+10, stmtNameBytes.Length));
-            offset += stmtNameLL;
-
-            // P2: 0x3831 Extended SQL Statement Text (CCSID 13488 = UTF-16BE, 4-byte length)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)extSqlLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3831);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 13488);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset+8, 4), (uint)sqlBytes.Length);
-            sqlBytes.CopyTo(buffer.Span.Slice(offset+12, sqlBytes.Length));
-            offset += extSqlLL;
-
-            // P3: 0x3812 SQL Statement Type = 2 (SELECT)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 8);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3812);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 2);
-            offset += 8;
-
-            // P4: 0x380A Describe Option = 0xD5
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 7);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x380A);
-            buffer.Span[offset+6] = 0xD5; offset += 7;
-            
-            // P5: 0x3809 Open Attributes = 0x80 (READ_ONLY)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 7);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3809);
-            buffer.Span[offset+6] = 0x80; offset += 7;
-
-            // P6: 0x3829 Extended Column Descriptor Option = 0xF1
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 7);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3829);
-            buffer.Span[offset+6] = 0xF1; offset += 7;
+            var ors = DbRequest.Ors.Diagnostics | DbRequest.Ors.DataFormat | DbRequest.Ors.ExtendedColumnDescriptors;
+            if (describeParameters) ors |= DbRequest.Ors.ParameterMarkerFormat;
+            var request = new DbRequest(0x1803, ors, rpbId)
+                .AddName(0x3806, statementName)
+                .AddStatementText(sql)
+                .AddInt16(0x3812, statementType)
+                .AddByte(0x380A, 0xD5);
+            if (readOnly) request.AddByte(0x3809, 0x80); // open attributes: read only
+            return request.AddByte(0x3829, 0xF1);         // extended column descriptors
         }
 
         /// <summary>
@@ -99,58 +65,24 @@ namespace SharpSeries.HostServer
         /// This initializes tracking structures on the DB2 server for a new cursor/statement combination.
         /// Required before performing practically any SQL work.
         /// </summary>
+        /// <remarks>
+        /// No SQL package name or library (0x3804/0x3801) unless extended dynamic support
+        /// is on. Naming a package makes the server use that *SQLPKG if it exists; one
+        /// created by CRTSQLPKG rather than by the host server then fails cursor opens
+        /// with SQL0827 ("not created using the QSQPRCED API"). Extended dynamic support
+        /// creates its package through the host server first (Create Package, 0x180F).
+        /// </remarks>
         public static void WriteCreateRpb(Memory<byte> buffer, int rpbId, string statementName, string cursorName, out int length)
-        {
-            var stmtNameBytes = CcsidConverter.GetBytes(37, statementName.PadRight(10, ' ').Substring(0, 10));
-            int stmtNameLL = 10 + stmtNameBytes.Length;
-            var cursorNameBytes = CcsidConverter.GetBytes(37, cursorName.PadRight(10, ' ').Substring(0, 10));
-            int cursorNameLL = 10 + cursorNameBytes.Length;
-            
-            // No SQL package name or library (0x3804/0x3801). Naming one makes the server
-            // use that *SQLPKG if it exists; a package created by CRTSQLPKG rather than by
-            // the host server then fails cursor opens with SQL0827 ("not created using the
-            // QSQPRCED API"). JTOpen sends a package only with "extended dynamic" on,
-            // after creating the package itself.
-            int parms = 2;
-            length = 40 + stmtNameLL + cursorNameLL;
-            
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
-            buffer.Span[4] = 0; buffer.Span[5] = 0;
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(6, 2), 0xE004);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(8, 4), 0);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(12, 4), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(16, 2), 20);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(18, 2), 0x1D00); // 0x1D00 Action: Create RPB
-            
-            // Request server acknowledgment so we know the RPB is ready before proceeding.
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(20, 4), 0x80000000);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(24, 4), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(28, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(30, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(32, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(34, 2), (ushort)rpbId); // Assigning ID
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(36, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(38, 2), (ushort)parms);
-            
-            int offset = 40;
-            
-            // Parameter Mapping: Statement, Cursor
-            
-            // 0x3806 Prepare Statement Name
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)stmtNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3806);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)stmtNameBytes.Length);
-            stmtNameBytes.CopyTo(buffer.Span.Slice(offset+10, stmtNameBytes.Length));
-            offset += stmtNameLL;
+            => CopyTo(CreateRpbRequest(rpbId, statementName, cursorName, package: null), buffer, out length);
 
-            // 0x380B Cursor Name
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)cursorNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x380B);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)cursorNameBytes.Length);
-            cursorNameBytes.CopyTo(buffer.Span.Slice(offset+10, cursorNameBytes.Length));
-            offset += cursorNameLL;
+        internal static DbRequest CreateRpbRequest(int rpbId, string statementName, string cursorName, SqlPackage? package)
+        {
+            var request = new DbRequest(0x1D00, DbRequest.Ors.ReturnData | DbRequest.Ors.MessageId | DbRequest.Ors.FirstLevelText, rpbId)
+                .AddName(0x3806, statementName)
+                .AddName(0x380B, cursorName);
+            if (package != null)
+                request.AddText(0x3804, package.Name).AddName(0x3801, package.Library);
+            return request;
         }
 
         /// <summary>
@@ -161,53 +93,36 @@ namespace SharpSeries.HostServer
         /// characters or turn a lookalike character into SQL syntax.
         /// </summary>
         public static void WritePrepareAndExecute(Memory<byte> buffer, int rpbId, string sql, string statementName, out int length)
+            => CopyTo(PrepareAndExecuteRequest(rpbId, sql, statementName), buffer, out length);
+
+        internal static DbRequest PrepareAndExecuteRequest(int rpbId, string sql, string statementName)
+            => new DbRequest(0x180D, DbRequest.Ors.Diagnostics, rpbId)
+                .AddName(0x3806, statementName)
+                .AddStatementText(sql);
+
+        /// <summary>
+        /// Builds an Execute (0x1805) request for the statement prepared in RPB
+        /// <paramref name="rpbId"/>, with parameter marker data (0x381F) described by
+        /// descriptor <paramref name="rpbId"/>. The reply's result data carries the output
+        /// parameter values.
+        /// </summary>
+        internal static DbRequest ExecuteRequest(int rpbId, string statementName, ParameterSet? parameters)
         {
-            var sqlBytes = System.Text.Encoding.BigEndianUnicode.GetBytes(sql);
-            int extSqlLL = 12 + sqlBytes.Length; // 4 (LL) + 2 (CP) + 2 (CCSID) + 4 (Length)
-
-            var stmtNameBytes = CcsidConverter.GetBytes(37, statementName.PadRight(10, ' ').Substring(0, 10));
-            int stmtNameLL = 10 + stmtNameBytes.Length;
-
-            int parms = 2; // Statement name and statement text
-            length = 40 + stmtNameLL + extSqlLL;
-
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
-            buffer.Span[4] = 0; buffer.Span[5] = 0;
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(6, 2), 0xE004);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(8, 4), 0);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(12, 4), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(16, 2), 20);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(18, 2), 0x180D); // Action: Prepare and Execute
-
-            // ORS Bitmap - SEND_REPLY_IMMED (0x80) | SQLCA (0x02) = 0x82000000
-            // SQLCA prompts DB2 to return success/fail structures natively within the response.
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(20, 4), 0x82000000);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(24, 4), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(28, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(30, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(32, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(34, 2), (ushort)rpbId);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(36, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(38, 2), (ushort)parms);
-
-            int offset = 40;
-
-            // 0x3806 Prepare Statement Name
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)stmtNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3806);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)stmtNameBytes.Length);
-            stmtNameBytes.CopyTo(buffer.Span.Slice(offset+10, stmtNameBytes.Length));
-            offset += stmtNameLL;
-
-            // 0x3831 Extended SQL Statement Text (CCSID 13488 = UTF-16BE, 4-byte length)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)extSqlLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3831);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 13488);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset+8, 4), (uint)sqlBytes.Length);
-            sqlBytes.CopyTo(buffer.Span.Slice(offset+12, sqlBytes.Length));
-            offset += extSqlLL;
+            var ors = DbRequest.Ors.Diagnostics;
+            if (parameters != null) ors |= DbRequest.Ors.ResultData;
+            var request = new DbRequest(0x1805, ors, rpbId, parameters != null ? rpbId : 0)
+                .AddName(0x3806, statementName);
+            if (parameters != null) request.Add(0x381F, parameters.Data);
+            return request;
         }
+
+        /// <summary>
+        /// Builds a Change Descriptor (0x1E00) request: the format (0x381E, extended) of the
+        /// parameter marker data that follows, in descriptor <paramref name="descriptorHandle"/>.
+        /// Like JTOpen, it asks for no reply.
+        /// </summary>
+        internal static DbRequest ChangeDescriptorRequest(int rpbId, int descriptorHandle, ParameterSet parameters)
+            => new DbRequest(0x1E00, DbRequest.Ors.None, rpbId, descriptorHandle).Add(0x381E, parameters.Format);
 
         /// <summary>
         /// Size of a request buffer large enough for any statement packet carrying
@@ -254,50 +169,22 @@ namespace SharpSeries.HostServer
         /// then retrieve the First N Rows of its execution result set.
         /// </summary>
         public static void WriteOpenDescribeFetch(Memory<byte> buffer, int rpbId, string cursorName, out int length)
+            => CopyTo(OpenDescribeFetchRequest(rpbId, cursorName, null), buffer, out length);
+
+        /// <summary>
+        /// Builds an Open, Describe and Fetch (0x180E) request: cursor name, read-only open
+        /// attributes, a blocking factor of 256 rows and, with parameters, the parameter
+        /// marker data (0x381F) described by descriptor <paramref name="rpbId"/>.
+        /// </summary>
+        internal static DbRequest OpenDescribeFetchRequest(int rpbId, string cursorName, ParameterSet? parameters)
         {
-            var cursorNameBytes = CcsidConverter.GetBytes(37, cursorName.PadRight(10, ' ').Substring(0, 10));
-            int cursorNameLL = 10 + cursorNameBytes.Length;
-
-            int parms = 3;
-            length = 40 + cursorNameLL + 7 + 10;
-            
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(0, 4), (uint)length);
-            buffer.Span[4] = 0; buffer.Span[5] = 0;
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(6, 2), 0xE004);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(8, 4), 0);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(12, 4), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(16, 2), 20);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(18, 2), 0x180E); // Action: Open Describe Fetch
-            
-            // ORS Bitmap - 0x86000000 = Return Immediate, Request Result Data blocks, Request Server SQLCA 
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(20, 4), 0x86000000); 
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(24, 4), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(28, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(30, 2), 1);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(32, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(34, 2), (ushort)rpbId); // Matching previous RPB!
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(36, 2), 0);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(38, 2), (ushort)parms);
-            
-            int offset = 40;
-
-            // 0x380B Cursor Name
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), (uint)cursorNameLL);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x380B);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+6, 2), 37);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+8, 2), (ushort)cursorNameBytes.Length);
-            cursorNameBytes.CopyTo(buffer.Span.Slice(offset+10, cursorNameBytes.Length));
-            offset += cursorNameLL;
-
-            // 0x3809 Open Attributes (0x80 = READ_ONLY hint to DB2 Engine)
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 7);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x3809);
-            buffer.Span[offset+6] = 0x80; offset += 7;
-
-            // 0x380C Blocking Factor: Request up to 256 rows directly in the reply to save latency
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset, 4), 10);
-            BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(offset+4, 2), 0x380C);
-            BinaryPrimitives.WriteUInt32BigEndian(buffer.Span.Slice(offset+6, 4), 256); offset += 10;
+            var request = new DbRequest(0x180E, DbRequest.Ors.Diagnostics | DbRequest.Ors.ResultData,
+                    rpbId, parameters != null ? rpbId : 0)
+                .AddName(0x380B, cursorName)
+                .AddByte(0x3809, 0x80)    // open attributes: read only
+                .AddInt32(0x380C, 256);   // blocking factor
+            if (parameters != null) request.Add(0x381F, parameters.Data);
+            return request;
         }
 
         /// <summary>
@@ -313,6 +200,7 @@ namespace SharpSeries.HostServer
             if (reply.Length < 40) throw new InvalidDataException($"Reply is too short ({reply.Length} bytes).");
 
             int offset = 40; // Step over header and template
+            int extendedDescriptors = -1;
             while (offset + 6 <= reply.Length)
             {
                 int ll = BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(offset, 4));
@@ -326,12 +214,69 @@ namespace SharpSeries.HostServer
                 {
                     case 0x3805: ParseOriginalFormat(block, result); break;
                     case 0x380C: ParseExtendedFormat(block, result); break;
-                    case 0x3812: ParseSuperExtendedFormat(block, result); break;
+                    case 0x3812: ParseSuperExtendedFormat(block, result.Columns, result); break;
+                    case 0x3813:
+                        if (!block.IsEmpty)
+                        {
+                            result.ParameterFormats = new List<ColumnDef>();
+                            ParseSuperExtendedFormat(block, result.ParameterFormats, null);
+                        }
+                        break;
                     case 0x3806: ParseResultData(block, result, headerLength: 14, rowSizeOffset: 12, rowSizeIs32Bit: false); break;
                     case 0x380E: ParseResultData(block, result, headerLength: 20, rowSizeOffset: 16, rowSizeIs32Bit: true); break;
+                    case 0x3811: extendedDescriptors = offset; break;
                 }
 
                 offset += ll;
+            }
+
+            // Applied last: the descriptors may arrive before the data format they describe.
+            if (extendedDescriptors >= 0)
+                ParseExtendedColumnDescriptors(reply, extendedDescriptors, result.Columns);
+        }
+
+        /// <summary>
+        /// Reads the extended column descriptors (0x3811, JTOpen DBExtendedColumnDescriptors):
+        /// column count (4), reserved (6), then 16 bytes per column (updatable (1),
+        /// searchable (1), flags (2), offset (4) and length (4) of its variable data,
+        /// reserved (4)). The variable data, at offsets counted from the parameter's LL,
+        /// holds LL/CP items: base column name (0x3900), base table name (0x3901), label
+        /// (0x3902, with a CCSID) and base table schema (0x3904).
+        /// </summary>
+        internal static void ParseExtendedColumnDescriptors(byte[] reply, int parameterOffset, List<ColumnDef> columns)
+        {
+            var parameter = reply.AsSpan(parameterOffset, BinaryPrimitives.ReadInt32BigEndian(reply.AsSpan(parameterOffset, 4)));
+            if (parameter.Length < 16) return;
+            int count = Math.Min(BinaryPrimitives.ReadInt32BigEndian(parameter.Slice(6, 4)), columns.Count);
+            for (int i = 0; i < count; i++)
+            {
+                int fixedStart = 6 + 10 + i * 16;
+                if (fixedStart + 16 > parameter.Length) break;
+                var col = columns[i];
+                var f = parameter.Slice(fixedStart, 16);
+                col.Updatable = f[0] switch { 0xF0 => false, 0xF1 or 0xF2 => true, _ => null };
+                col.Flags = (ExtendedColumnFlags)(BinaryPrimitives.ReadUInt16BigEndian(f.Slice(2, 2)) & 0xF000);
+                int varOffset = BinaryPrimitives.ReadInt32BigEndian(f.Slice(4, 4));
+                int varLength = BinaryPrimitives.ReadInt32BigEndian(f.Slice(8, 4));
+                if (varLength <= 0 || varOffset < 0 || varOffset + varLength > parameter.Length) continue;
+
+                for (int v = varOffset; v + 6 <= varOffset + varLength;)
+                {
+                    int itemLength = BinaryPrimitives.ReadInt32BigEndian(parameter.Slice(v, 4));
+                    if (itemLength < 6 || v + itemLength > varOffset + varLength) break;
+                    ushort code = BinaryPrimitives.ReadUInt16BigEndian(parameter.Slice(v + 4, 2));
+                    var value = parameter.Slice(v + 6, itemLength - 6);
+                    switch (code)
+                    {
+                        case 0x3900: col.BaseColumnName = ReadName(value, 37, i); break;
+                        case 0x3901: col.BaseTableName = ReadName(value, 37, i); break;
+                        case 0x3904: col.BaseSchemaName = ReadName(value, 37, i); break;
+                        case 0x3902 when value.Length >= 2:
+                            col.Label = ReadName(value.Slice(2), BinaryPrimitives.ReadUInt16BigEndian(value), i);
+                            break;
+                    }
+                    v += itemLength;
+                }
             }
         }
 
@@ -406,12 +351,14 @@ namespace SharpSeries.HostServer
         // Super extended data format: 16-byte header, 48-byte fixed field descriptions,
         // and per field an offset/length (at 32/36 of its description) to variable
         // LL/CP items; 0x3840 holds the column name (CCSID (2) then the name).
-        private static void ParseSuperExtendedFormat(ReadOnlySpan<byte> block, QueryResult result)
+        private static void ParseSuperExtendedFormat(ReadOnlySpan<byte> block, List<ColumnDef> columns, QueryResult? result)
         {
+            // A statement with no result columns (or no parameter markers) gets an empty block.
+            if (block.Length == 0) return;
             Need(block, 16, "Super extended data format");
             int fields = BinaryPrimitives.ReadInt32BigEndian(block.Slice(4, 4));
-            result.RowSize = BinaryPrimitives.ReadInt32BigEndian(block.Slice(12, 4));
-            if (result.Columns.Count > 0) return;
+            if (result != null) result.RowSize = BinaryPrimitives.ReadInt32BigEndian(block.Slice(12, 4));
+            if (columns.Count > 0) return;
             if (fields < 0) throw new InvalidDataException($"Super extended data format declares {fields} fields.");
             Need(block, 16 + fields * 48, "Super extended data format");
 
@@ -426,6 +373,8 @@ namespace SharpSeries.HostServer
                     Scale = BinaryPrimitives.ReadInt16BigEndian(f.Slice(8, 2)),
                     Precision = BinaryPrimitives.ReadInt16BigEndian(f.Slice(10, 2)),
                     Ccsid = BinaryPrimitives.ReadUInt16BigEndian(f.Slice(12, 2)),
+                    ParameterType = f[14],
+                    LobMaxSize = BinaryPrimitives.ReadInt32BigEndian(f.Slice(26, 4)),
                 };
 
                 int varStart = fixedStart + BinaryPrimitives.ReadInt32BigEndian(f.Slice(32, 4));
@@ -443,7 +392,7 @@ namespace SharpSeries.HostServer
                     v += itemLength;
                 }
 
-                result.Columns.Add(col);
+                columns.Add(col);
             }
         }
 

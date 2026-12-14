@@ -10,6 +10,7 @@ namespace SharpSeries.Tests.Data;
 /// each test seeds the connection pool with a session attached to the fake server, then
 /// checks the requests the provider sends.
 /// </summary>
+[Collection("Session timing")]
 public class DatabaseFlowTests
 {
     private const ushort CreateRpb = 0x1D00, PrepareExecute = 0x180D, Prepare = 0x1803,
@@ -20,7 +21,7 @@ public class DatabaseFlowTests
     // as the first statement of the new one, with no commit after it.
     private static readonly ushort[] Begin = { Commit, CreateRpb, PrepareExecute, DeleteRpb };
 
-    private static async Task<Db2Connection> OpenAsync(FakeDatabaseServer server, string extra = "")
+    internal static async Task<Db2Connection> OpenAsync(FakeDatabaseServer server, string extra = "")
     {
         // A unique server name gives each test its own pool queue.
         var connection = new Db2Connection($"Server=fake-{Guid.NewGuid():N};User ID=TEST;Password=x;{extra}");
@@ -195,7 +196,8 @@ public class DatabaseFlowTests
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = "INSERT INTO FAIL VALUES (1)";
-        Assert.Throws<InvalidOperationException>(() => cmd.ExecuteNonQuery());
+        var error = Assert.Throws<Db2Exception>(() => cmd.ExecuteNonQuery());
+        Assert.Equal(-204, error.ReturnCode);
 
         // No automatic rollback or commit: earlier work in the transaction is still pending.
         Assert.Equal(Begin.Concat(new ushort[] { CreateRpb, PrepareExecute, DeleteRpb }), server.RequestIds);
@@ -254,7 +256,7 @@ public class DatabaseFlowTests
 
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT N FROM FAIL";
-        Assert.Throws<InvalidOperationException>(() => cmd.ExecuteReader());
+        Assert.Throws<Db2Exception>(() => cmd.ExecuteReader());
 
         Assert.Equal(new ushort[] { CreateRpb, Prepare, DeleteRpb }, server.RequestIds);
     }
@@ -395,7 +397,9 @@ public class DatabaseFlowTests
             SharpSeries.Logging.Db2Logger.IncludeSensitiveData = true;
             cmd.ExecuteNonQuery();
             lock (log) text = string.Join("\n", log);
-            Assert.Contains("4111111111111111", text);
+            Assert.Contains("UPDATE T SET CARD = ?", text);
+            // The value is bound, never part of the statement text.
+            Assert.DoesNotContain("4111111111111111", text);
         }
         finally
         {

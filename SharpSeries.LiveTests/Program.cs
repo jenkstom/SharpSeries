@@ -1,0 +1,444 @@
+// Checks SharpSeries against a real IBM i. See README.md.
+using System.Data;
+using System.Data.Common;
+using System.Numerics;
+using SharpSeries.Data;
+using SharpSeries.DataQueues;
+using SharpSeries.Logging;
+using SharpSeries.Types;
+
+var argList = args.ToList();
+int envAt = argList.IndexOf("--env");
+if (envAt >= 0)
+{
+    if (envAt + 1 >= argList.Count) { Console.Error.WriteLine("--env needs a file name."); return 2; }
+    foreach (var line in File.ReadAllLines(argList[envAt + 1]))
+    {
+        if (string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith('#')) continue;
+        var parts = line.Split('=', 2);
+        if (parts.Length == 2) Environment.SetEnvironmentVariable(parts[0].Trim(), parts[1].Trim());
+    }
+    argList.RemoveRange(envAt, 2);
+}
+
+string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
+string system = Env("DB2_SYSTEM") ?? "", user = Env("DB2_USER") ?? "", password = Env("DB2_PASSWORD") ?? "";
+string lib = (Env("DB2_LIBRARY") ?? "").ToUpperInvariant();
+
+bool trace = Env("SS_TRACE") == "1";
+Db2Logger.Level = trace ? Db2LogLevel.Trace : Db2LogLevel.Warn;
+Db2Logger.LogAction = (level, message) => Console.WriteLine($"    [{level}] {message}");
+
+string Cs(string extra = "") => $"Server={system};User ID={user};Password={password};{extra}";
+
+Db2Connection Open(string extra = "")
+{
+    var c = new Db2Connection(Cs(extra));
+    c.Open();
+    return c;
+}
+
+int Exec(DbConnection c, string sql, params object?[] values)
+{
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = sql;
+    foreach (var v in values) cmd.Parameters.Add(new Db2Parameter { Value = v ?? DBNull.Value });
+    return cmd.ExecuteNonQuery();
+}
+
+object? Scalar(DbConnection c, string sql, params object?[] values)
+{
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = sql;
+    foreach (var v in values) cmd.Parameters.Add(new Db2Parameter { Value = v ?? DBNull.Value });
+    return cmd.ExecuteScalar();
+}
+
+void TryExec(DbConnection c, string sql)
+{
+    try { Exec(c, sql); } catch (Exception ex) when (ex is Db2Exception or TimeoutException) { }
+}
+
+void Check(bool condition, string what)
+{
+    if (!condition) throw new CheckFailed(what);
+}
+
+void Equal<T>(T expected, T actual, string what)
+{
+    if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        throw new CheckFailed($"{what}: expected <{expected}>, got <{actual}>");
+}
+
+var checks = new List<(string Name, string About, Action Run)>();
+void Add(string name, string about, Action run) => checks.Add((name, about, run));
+
+// ---------------------------------------------------------------------------
+
+Add("connect", "signs on, reports the release, reads many rows across fetch blocks", () =>
+{
+    using var c = Open();
+    Console.WriteLine($"    server version {c.ServerVersion}");
+    long expected = Convert.ToInt64(Scalar(c, "SELECT COUNT(*) FROM QSYS2.SYSCOLUMNS WHERE TABLE_SCHEMA = 'QSYS2'"));
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = "SELECT TABLE_NAME, COLUMN_NAME FROM QSYS2.SYSCOLUMNS WHERE TABLE_SCHEMA = 'QSYS2'";
+    using var r = cmd.ExecuteReader();
+    long rows = 0;
+    while (r.Read()) rows++;
+    Equal(expected, rows, "rows read");
+});
+
+Add("params", "binds values of every common type on the server", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_P");
+    Exec(c, $@"CREATE TABLE {lib}.SSLT_P (ID INT, NAME VARCHAR(60), AMT DECIMAL(11, 2), D DATE, TS TIMESTAMP,
+               B BOOLEAN, S SMALLINT, C1 CHAR(1), BIN VARBINARY(10), BIG BIGINT, F DOUBLE, N VARCHAR(10), G CHAR(36))");
+    string name = "O'Brien \"q\" ; DROP TABLE X -- ?";
+    var ts = new DateTime(2026, 12, 14, 15, 16, 17, 123).AddTicks(4560);
+    var guid = Guid.NewGuid();
+    int n = Exec(c, $"INSERT INTO {lib}.SSLT_P VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        1, name, 1234.56m, new DateOnly(2026, 2, 28), ts, true, (short)-7, "Y", new byte[] { 1, 2, 255 }, long.MaxValue, 1.5e300, null, guid);
+    Equal(1, n, "rows inserted");
+
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = $"SELECT * FROM {lib}.SSLT_P WHERE NAME = ? AND AMT = ? AND B = ?";
+    cmd.Parameters.Add(new Db2Parameter { Value = name });
+    cmd.Parameters.Add(new Db2Parameter { Value = 1234.56m });
+    cmd.Parameters.Add(new Db2Parameter { Value = true });
+    using var r = cmd.ExecuteReader();
+    Check(r.Read(), "the row is found by its bound values");
+    Equal(name, r.GetString(1), "NAME");
+    Equal(1234.56m, r.GetDecimal(2), "AMT");
+    Equal(new DateTime(2026, 2, 28), r.GetDateTime(3), "D");
+    Equal(ts, r.GetDateTime(4), "TS");
+    Equal(true, r.GetBoolean(5), "B");
+    Equal((short)-7, r.GetInt16(6), "S");
+    Equal("Y", r.GetString(7), "C1");
+    Equal("0102FF", Convert.ToHexString((byte[])r.GetValue(8)), "BIN");
+    Equal(long.MaxValue, r.GetInt64(9), "BIG");
+    Equal(1.5e300, r.GetDouble(10), "F");
+    Check(r.IsDBNull(11), "N is null");
+    Equal(guid.ToString(), r.GetString(12), "G");
+
+    // A bool into SMALLINT and CHAR(1) columns.
+    Exec(c, $"UPDATE {lib}.SSLT_P SET S = ?, C1 = ?", true, false);
+    Equal("1|0", $"{Scalar(c, $"SELECT S FROM {lib}.SSLT_P")}|{Scalar(c, $"SELECT C1 FROM {lib}.SSLT_P")}", "bool into SMALLINT and CHAR(1)");
+
+    // Null typed by DbType in a WHERE clause.
+    using var nul = c.CreateCommand();
+    nul.CommandText = $"SELECT COUNT(*) FROM {lib}.SSLT_P WHERE N IS NOT DISTINCT FROM ?";
+    nul.Parameters.Add(new Db2Parameter { Value = DBNull.Value, DbType = DbType.String });
+    Equal(1, Convert.ToInt32(nul.ExecuteScalar()), "null parameter matches a null column");
+});
+
+Add("outparams", "calls a procedure with OUT and INOUT parameters and a RETURN value", () =>
+{
+    using var c = Open();
+    Exec(c, $@"CREATE OR REPLACE PROCEDURE {lib}.SSLT_PROC (IN A INT, OUT B VARCHAR(20), INOUT C DECIMAL(9, 2))
+               LANGUAGE SQL BEGIN SET B = 'got ' CONCAT VARCHAR(A); SET C = C * 2; RETURN 7; END");
+    using var cmd = c.CreateCommand();
+    cmd.CommandType = CommandType.StoredProcedure;
+    cmd.CommandText = $"{lib}.SSLT_PROC";
+    var ret = new Db2Parameter { Direction = ParameterDirection.ReturnValue };
+    var a = new Db2Parameter { Value = 42 };
+    var b = new Db2Parameter { Direction = ParameterDirection.Output, DbType = DbType.String, Size = 20 };
+    var cc = new Db2Parameter { Direction = ParameterDirection.InputOutput, Value = 10.25m };
+    cmd.Parameters.Add(ret); cmd.Parameters.Add(a); cmd.Parameters.Add(b); cmd.Parameters.Add(cc);
+    cmd.ExecuteNonQuery();
+    Equal("got 42", b.Value as string, "OUT B");
+    Equal(20.50m, Convert.ToDecimal(cc.Value), "INOUT C");
+    Equal(7, Convert.ToInt32(ret.Value), "RETURN value");
+});
+
+Add("errors", "reports SQLSTATE, SQLCODE, message ID and text", () =>
+{
+    using var c = Open();
+    try
+    {
+        Scalar(c, $"SELECT * FROM {lib}.SSLT_NOSUCH");
+        throw new CheckFailed("no error");
+    }
+    catch (Db2Exception ex)
+    {
+        Console.WriteLine($"    {ex.Message}");
+        Equal("42704", ex.SqlState, "SQLSTATE");
+        Equal(-204, ex.SqlCode, "SQLCODE");
+        Equal("SQL0204", ex.MessageId, "message ID");
+        Check(ex.Message.Contains("SSLT_NOSUCH"), "the message names the object");
+    }
+    // The session is still usable afterwards.
+    Equal(1, Convert.ToInt32(Scalar(c, "VALUES 1")), "next statement");
+
+    try { Exec(c, $"INSERT INTO {lib}.SSLT_NOSUCH VALUES (?)", 1); throw new CheckFailed("no error"); }
+    catch (Db2Exception ex) { Equal("42704", ex.SqlState, "SQLSTATE of a bound statement"); }
+});
+
+Add("decimals", "reads DECIMAL(31) and DECFLOAT(34) values beyond .NET decimal", () =>
+{
+    using var c = Open();
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = @"VALUES (CAST('9999999999999999999999999999999' AS DECIMAL(31, 0)),
+                                CAST('0.123456789012345678901234567891' AS DECIMAL(31, 30)),
+                                CAST('-1.5E+300' AS DECFLOAT(34)),
+                                CAST('NaN' AS DECFLOAT(34)),
+                                CAST('-Infinity' AS DECFLOAT(16)),
+                                CAST(12.345 AS DECIMAL(31, 3)),
+                                CAST(12.5 AS NUMERIC(31, 1)))";
+    using var r = cmd.ExecuteReader();
+    Check(r.Read(), "a row");
+    Equal(new string('9', 31), r.GetFieldValue<Db2Decimal>(0).ToString(), "DECIMAL(31) exact");
+    Equal(BigInteger.Parse(new string('9', 31)), r.GetFieldValue<BigInteger>(0), "as BigInteger");
+    Equal(new string('9', 31), r.GetString(0), "GetString");
+    try { r.GetValue(0); throw new CheckFailed("GetValue did not overflow"); }
+    catch (OverflowException ex) { Check(ex.Message.Contains("Db2Decimal"), "overflow message points to Db2Decimal"); }
+    Equal(0.1234567890123456789012345679m, r.GetDecimal(1), "30 decimal places round to decimal");
+    Equal("0.123456789012345678901234567891", r.GetString(1), "exact text");
+    Equal(-1.5e300, r.GetDouble(2), "DECFLOAT as double");
+    Check(r.GetFieldValue<Db2Decimal>(3).IsNaN, "NaN");
+    Check(double.IsNaN(r.GetDouble(3)), "NaN as double");
+    Check(r.GetFieldValue<Db2Decimal>(4) is { IsInfinity: true, IsNegative: true }, "-Infinity");
+    Equal(12.345m, r.GetDecimal(5), "small DECIMAL(31) as decimal");
+    Equal(12.5m, r.GetDecimal(6), "zoned NUMERIC(31)");
+});
+
+Add("lobs", "writes and reads BLOB, CLOB, DBCLOB and XML, inline and through locators", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_LOB");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_LOB (ID INT, B BLOB(1M), C CLOB(1M), D DBCLOB(100K) CCSID 1200, X XML)");
+    var blob = new byte[50_000];
+    new Random(1).NextBytes(blob);
+    string clob = string.Concat(Enumerable.Repeat("Lorem ipsum dolor sit amet, ", 1000));
+    string dbclob = string.Concat(Enumerable.Repeat("日本語テキスト ", 3000));
+    string xml = "<doc><a>1</a><b>é</b></doc>";
+    Exec(c, $"INSERT INTO {lib}.SSLT_LOB VALUES (1, ?, ?, ?, XMLPARSE(DOCUMENT CAST(? AS CLOB(1M))))", blob, clob, dbclob, xml);
+    Exec(c, $"INSERT INTO {lib}.SSLT_LOB VALUES (2, ?, ?, ?, NULL)", new byte[] { 9 }, "short", "短い");
+
+    foreach (var threshold in new[] { "", "LOB Threshold=1000" })
+    {
+        using var c2 = Open(threshold);
+        using var cmd = c2.CreateCommand();
+        cmd.CommandText = $"SELECT B, C, D, X FROM {lib}.SSLT_LOB ORDER BY ID";
+        using var r = cmd.ExecuteReader();
+        string how = threshold == "" ? "inline" : "locator";
+        Check(r.Read(), "row 1");
+        Equal(Convert.ToHexString(blob), Convert.ToHexString((byte[])r.GetValue(0)), $"BLOB {how}");
+        Equal(clob, r.GetString(1), $"CLOB {how}");
+        Equal(dbclob, r.GetString(2), $"DBCLOB {how}");
+        Check(r.GetString(3).Contains("<b>é</b>"), $"XML {how}: {r.GetString(3)}");
+        Check(r.Read(), "row 2");
+        Equal("09", Convert.ToHexString((byte[])r.GetValue(0)), $"short BLOB {how}");
+        Equal("short", r.GetString(1), $"short CLOB {how}");
+        Equal("短い", r.GetString(2), $"short DBCLOB {how}");
+        Check(r.IsDBNull(3), $"null XML {how}");
+        Equal(typeof(byte[]), r.GetFieldType(0), "BLOB field type");
+        Equal(typeof(string), r.GetFieldType(1), "CLOB field type");
+    }
+});
+
+Add("schema", "reports base table, key, alias, expression and identity columns", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_K");
+    Exec(c, $@"CREATE TABLE {lib}.SSLT_K (ID INT NOT NULL PRIMARY KEY, CODE CHAR(5) NOT NULL UNIQUE,
+               NAME VARCHAR(20), GEN INT GENERATED ALWAYS AS IDENTITY)");
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = $"SELECT ID, CODE, NAME AS ALIASNAME, ID + 1 AS EXPR, GEN FROM {lib}.SSLT_K";
+    using var r = cmd.ExecuteReader();
+    var t = r.GetSchemaTable()!;
+    foreach (DataRow row in t.Rows)
+        Console.WriteLine($"    {row["ColumnName"],-10} base={row["BaseSchemaName"]}.{row["BaseTableName"]}.{row["BaseColumnName"]} key={row["IsKey"]} unique={row["IsUnique"]} aliased={row["IsAliased"]} expr={row["IsExpression"]} identity={row["IsAutoIncrement"]} updatable={row["IsUpdatable"]}");
+    DataRow Col(string name) => t.Rows.Cast<DataRow>().Single(x => (string)x["ColumnName"] == name);
+    Equal("SSLT_K", Col("ID")["BaseTableName"] as string, "base table");
+    Equal(lib, Col("ID")["BaseSchemaName"] as string, "base schema");
+    Equal(true, Col("ID")["IsKey"], "primary key column is a key");
+    Equal(true, Col("CODE")["IsKey"], "unique column is a key");
+    Equal(true, Col("CODE")["IsUnique"], "unique column is unique");
+    Equal(false, Col("ALIASNAME")["IsKey"], "plain column is no key");
+    Equal("NAME", Col("ALIASNAME")["BaseColumnName"] as string, "base column of an alias");
+    Equal(true, Col("ALIASNAME")["IsAliased"], "alias");
+    Equal(true, Col("EXPR")["IsExpression"], "expression");
+    Equal(true, Col("GEN")["IsAutoIncrement"], "identity");
+});
+
+Add("pool", "does not pool a session whose schema changed", () =>
+{
+    SharpSeries.Pool.ConnectionPool.ClearAllPools();
+    string first, second, third;
+    using (var c = Open()) first = (string)Scalar(c, "VALUES QSYS2.JOB_NAME")!;
+    using (var c = Open()) second = (string)Scalar(c, "VALUES QSYS2.JOB_NAME")!;
+    Equal(first, second, "a clean session is reused");
+    using (var c = Open()) Exec(c, "SET SCHEMA QSYS2");
+    using (var c = Open())
+    {
+        third = (string)Scalar(c, "VALUES QSYS2.JOB_NAME")!;
+        Check(third != first, "the changed session was not reused");
+        Equal(user.ToUpperInvariant(), ((string)Scalar(c, "VALUES CURRENT SCHEMA")!).Trim(), "default schema");
+    }
+});
+
+Add("cancel", "ends the server job of a CL command that ignores a cancel", () =>
+{
+    using var c = Open();
+    string job = (string)Scalar(c, "VALUES QSYS2.JOB_NAME")!;
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = "CALL QSYS2.QCMDEXC('DLYJOB DLY(120)')";
+    cmd.CommandTimeout = 2;
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    try { cmd.ExecuteNonQuery(); throw new CheckFailed("no timeout"); }
+    catch (TimeoutException) { }
+    Console.WriteLine($"    gave up after {watch.Elapsed.TotalSeconds:F1} s; server job {job}");
+    Thread.Sleep(3000);
+    using var other = Open();
+    string? status = Scalar(other, "SELECT V_JOB_STATUS CONCAT '/' CONCAT COALESCE(V_ACTIVE_JOB_STATUS, '-') FROM TABLE(QSYS2.GET_JOB_INFO(?)) X", job) as string;
+    Console.WriteLine($"    job status afterwards: {status?.Trim()}");
+    Check(status is null || !status.StartsWith("ACTIVE"), $"the job is still running ({status})");
+});
+
+Add("readonly", "rolls back what a function called by a read-only query changes", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_RO");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_RO (N INT)");
+    string journaled = Scalar(c, $"SELECT JOURNALED FROM TABLE(QSYS2.OBJECT_STATISTICS('{lib}', '*FILE', 'SSLT_RO')) X") as string ?? "?";
+    Console.WriteLine($"    SSLT_RO journaled: {journaled}");
+    // An SQL function runs its statements at the commitment control level it was created
+    // with. One created under commitment control is caught; one created with *NONE is not.
+    Exec(c, $@"CREATE OR REPLACE FUNCTION {lib}.SSLT_WRITE () RETURNS INT LANGUAGE SQL MODIFIES SQL DATA NOT DETERMINISTIC
+               SET OPTION COMMIT = *CHG
+               BEGIN INSERT INTO {lib}.SSLT_RO VALUES (1); RETURN 1; END");
+    Exec(c, $@"CREATE OR REPLACE FUNCTION {lib}.SSLT_WRITEN () RETURNS INT LANGUAGE SQL MODIFIES SQL DATA NOT DETERMINISTIC
+               SET OPTION COMMIT = *NONE
+               BEGIN INSERT INTO {lib}.SSLT_RO VALUES (2); RETURN 1; END");
+
+    foreach (var how in new[] { "Read Only=true", "SetReadOnly" })
+    {
+        using var ro = how == "SetReadOnly" ? Open() : Open(how);
+        if (how == "SetReadOnly") ro.SetReadOnly(true);
+        try
+        {
+            object? v = Scalar(ro, $"SELECT {lib}.SSLT_WRITE() FROM SYSIBM.SYSDUMMY1");
+            Console.WriteLine($"    {how}: the query ran (returned {v})");
+        }
+        catch (Db2Exception ex)
+        {
+            Console.WriteLine($"    {how}: the query failed: {ex.Message}");
+        }
+        Equal(0, Convert.ToInt32(Scalar(c, $"SELECT COUNT(*) FROM {lib}.SSLT_RO WHERE N = 1")), $"{how}: rows the function inserted");
+        try { Exec(ro, $"DELETE FROM {lib}.SSLT_RO"); throw new CheckFailed("ExecuteNonQuery allowed"); }
+        catch (InvalidOperationException) { }
+
+        try { Scalar(ro, $"SELECT {lib}.SSLT_WRITEN() FROM SYSIBM.SYSDUMMY1"); } catch (Db2Exception) { }
+        Console.WriteLine($"    {how}: a COMMIT(*NONE) function's insert {(Convert.ToInt32(Scalar(c, $"SELECT COUNT(*) FROM {lib}.SSLT_RO WHERE N = 2")) > 0 ? "was kept (beyond reach, as documented)" : "was undone")}");
+        Exec(c, $"DELETE FROM {lib}.SSLT_RO");
+    }
+});
+
+Add("package", "prepares statements into an SQL package (extended dynamic)", () =>
+{
+    using (var c = Open())
+        TryExec(c, $"CALL QSYS2.QCMDEXC('DLTSQLPKG SQLPKG({lib}/SSLT*)')");
+    for (int i = 0; i < 2; i++)
+    {
+        using var c = Open($"Extended Dynamic=true;Package=SSLT;Package Library={lib}");
+        Equal(1, Convert.ToInt32(Scalar(c, "SELECT COUNT(*) FROM SYSIBM.SYSDUMMY1 WHERE ? > 0", 1)), "query in a package");
+        Equal(1, Convert.ToInt32(Scalar(c, "VALUES 1")), "query outside the package");
+    }
+    using var check = Open();
+    var name = Scalar(check, $"SELECT PACKAGE_NAME FROM QSYS2.SYSPACKAGE WHERE PACKAGE_SCHEMA = '{lib}' AND PACKAGE_NAME LIKE 'SSLT%'") as string;
+    Console.WriteLine($"    package: {lib}/{name}");
+    Check(name != null, "the package exists");
+    // Pooled sessions keep the package open: end them before deleting it.
+    SharpSeries.Pool.ConnectionPool.ClearAllPools();
+    TryExec(check, $"CALL QSYS2.QCMDEXC('DLTSQLPKG SQLPKG({lib}/SSLT*)')");
+});
+
+Add("tls", "connects over TLS (needs a certificate assigned to the host servers)", () =>
+{
+    try
+    {
+        using var c = Open("Encrypt=true;TrustServerCertificate=true;Pooling=false");
+        Equal(1, Convert.ToInt32(Scalar(c, "VALUES 1")), "query over TLS");
+    }
+    catch (Exception ex) when (ex is System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or IOException)
+    {
+        throw new Skip($"TLS is not available on this server: {ex.Message}");
+    }
+});
+
+Add("dtaq", "writes and reads a data queue", () =>
+{
+    using (var c = Open())
+    {
+        TryExec(c, $"CALL QSYS2.QCMDEXC('DLTDTAQ DTAQ({lib}/SSLTDQ)')");
+        Exec(c, $"CALL QSYS2.QCMDEXC('CRTDTAQ DTAQ({lib}/SSLTDQ) MAXLEN(100)')");
+    }
+    try
+    {
+        using var dq = new DataQueueConnection(Cs());
+        try { dq.OpenAsync().GetAwaiter().GetResult(); }
+        catch (IOException ex) { throw new Skip($"the data queue server dropped the connection: {ex.Message}"); }
+        var queue = new DataQueue(dq, "SSLTDQ", lib);
+        queue.WriteAsync("hello").GetAwaiter().GetResult();
+        var entry = queue.ReadAsync().GetAwaiter().GetResult();
+        Equal("hello", entry?.GetString(dq.Ccsid).TrimEnd(), "entry read back");
+    }
+    finally
+    {
+        using var c = Open();
+        TryExec(c, $"CALL QSYS2.QCMDEXC('DLTDTAQ DTAQ({lib}/SSLTDQ)')");
+    }
+});
+
+// ---------------------------------------------------------------------------
+
+if (argList.Remove("--list"))
+{
+    foreach (var (name, about, _) in checks) Console.WriteLine($"{name,-10} {about}");
+    return 0;
+}
+if (system == "" || user == "" || password == "" || lib == "")
+{
+    Console.Error.WriteLine("Set DB2_SYSTEM, DB2_USER, DB2_PASSWORD and DB2_LIBRARY (or pass --env FILE). See README.md.");
+    return 2;
+}
+var unknown = argList.Where(a => checks.All(c => c.Name != a)).ToList();
+if (unknown.Count > 0) { Console.Error.WriteLine($"Unknown check(s): {string.Join(", ", unknown)}. Use --list."); return 2; }
+
+int failed = 0, skipped = 0, passed = 0;
+foreach (var (name, about, run) in checks.Where(c => argList.Count == 0 || argList.Contains(c.Name)))
+{
+    Console.WriteLine($"{name}: {about}");
+    try
+    {
+        run();
+        passed++;
+        Console.WriteLine($"  PASS {name}");
+    }
+    catch (Skip s)
+    {
+        skipped++;
+        Console.WriteLine($"  SKIP {name}: {s.Message}");
+    }
+    catch (Exception ex)
+    {
+        failed++;
+        Console.WriteLine($"  FAIL {name}: {(ex is CheckFailed ? ex.Message : ex.ToString())}");
+    }
+}
+
+using (var c = Open())
+{
+    foreach (var obj in new[] { "TABLE SSLT_P", "TABLE SSLT_LOB", "TABLE SSLT_K", "TABLE SSLT_RO", "FUNCTION SSLT_WRITE", "FUNCTION SSLT_WRITEN", "PROCEDURE SSLT_PROC" })
+    {
+        var parts = obj.Split(' ');
+        TryExec(c, $"DROP {parts[0]} {lib}.{parts[1]}");
+    }
+}
+
+Console.WriteLine($"{passed} passed, {failed} failed, {skipped} skipped");
+return failed;
+
+sealed class CheckFailed(string message) : Exception(message);
+sealed class Skip(string message) : Exception(message);

@@ -112,8 +112,150 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
                 ? schema[1..^1].Replace("\"\"", "\"")
                 : schema.ToUpperInvariant();
             string database = Database.Trim();
-            return new(system, schema.Length > 0 ? schema : null, database.Length > 0 ? database : null);
+            return new(system, schema.Length > 0 ? schema : null, database.Length > 0 ? database : null)
+            {
+                LobThreshold = LobThreshold,
+                ReadOnly = ReadOnly,
+                Tls = TlsOptions,
+                Package = SqlPackage,
+                PackageCriteriaSelect = string.Equals(PackageCriteria.Trim(), "select", StringComparison.OrdinalIgnoreCase),
+            };
         }
+    }
+
+    private bool Flag(string key, bool defaultValue, params string[] aliases)
+    {
+        foreach (var name in aliases.Prepend(key))
+        {
+            if (!TryGetValue(name, out var v) || v == null) continue;
+            string text = v.ToString()!.Trim();
+            if (bool.TryParse(text, out var b)) return b;
+            return text.ToLowerInvariant() switch
+            {
+                "yes" or "1" or "on" or "required" or "mandatory" => true,
+                "no" or "0" or "off" or "optional" => false,
+                _ => throw new ArgumentException($"{name} must be true or false, not '{text}'."),
+            };
+        }
+        return defaultValue;
+    }
+
+    /// <summary>
+    /// Whether to encrypt the connection with TLS (default false). The host servers'
+    /// secure ports are used: the Server Mapper names them ("as-database-s", "as-dtaq-s"),
+    /// normally 9471 and 9472. Also accepted as "SSL" or "Secure".
+    /// </summary>
+    public bool Encrypt
+    {
+        get => Flag("Encrypt", false, "SSL", "Secure");
+        set => this["Encrypt"] = value;
+    }
+
+    /// <summary>
+    /// With <see cref="Encrypt"/>, accept the server's certificate without checking it
+    /// (default false). Only for test systems with self-signed certificates: the
+    /// connection is encrypted but the server is not authenticated.
+    /// </summary>
+    public bool TrustServerCertificate
+    {
+        get => Flag("TrustServerCertificate", false, "Trust Server Certificate");
+        set => this["TrustServerCertificate"] = value;
+    }
+
+    internal SharpSeries.HostServer.TlsOptions? TlsOptions => Encrypt ? new(TrustServerCertificate) : null;
+
+    /// <summary>
+    /// LOB values (BLOB, CLOB, DBCLOB, XML) up to this many bytes are sent inline with
+    /// their row; larger ones are read through a locator when the value is asked for.
+    /// 0 to 15728640, the default and the server's maximum, as in JTOpen ("lob threshold").
+    /// </summary>
+    public int LobThreshold
+    {
+        get => TryGetValue("LOB Threshold", out var v) && int.TryParse(v?.ToString(), out var n)
+            ? Math.Clamp(n, 0, SharpSeries.HostServer.HostServerConnectionManager.MaxLobThreshold)
+            : SharpSeries.HostServer.HostServerConnectionManager.MaxLobThreshold;
+        set => this["LOB Threshold"] = value;
+    }
+
+    /// <summary>
+    /// Extended dynamic support (default false): statements are prepared into an SQL
+    /// package (*SQLPKG) on the server that later connections reuse, as JTOpen's
+    /// "extended dynamic". Needs <see cref="Package"/>. The package is created through
+    /// the host server on first use.
+    /// </summary>
+    public bool ExtendedDynamic
+    {
+        get => Flag("Extended Dynamic", false);
+        set => this["Extended Dynamic"] = value;
+    }
+
+    /// <summary>
+    /// The SQL package name: up to 6 characters, to which four characters describing the
+    /// connection's settings are added (as JTOpen and ODBC do), so connections with
+    /// different settings never share a package.
+    /// </summary>
+    public string Package
+    {
+        get => TryGetValue("Package", out var v) ? v?.ToString() ?? "" : "";
+        set => this["Package"] = value;
+    }
+
+    /// <summary>The library for the SQL package (default QGPL).</summary>
+    public string PackageLibrary
+    {
+        get => TryGetValue("Package Library", out var v) && v?.ToString() is { Length: > 0 } lib ? lib : "QGPL";
+        set => this["Package Library"] = value;
+    }
+
+    /// <summary>
+    /// Which statements go in the package: "default" (those with parameter markers, and
+    /// INSERT ... SELECT) or "select" (also every SELECT).
+    /// </summary>
+    public string PackageCriteria
+    {
+        get => TryGetValue("Package Criteria", out var v) && v?.ToString() is { Length: > 0 } c ? c : "default";
+        set => this["Package Criteria"] = value;
+    }
+
+    // Package name suffix characters, as JTOpen JDPackageManager and ODBC use them.
+    private const string SuffixInvariant = "9876543210ZYXWVUTSRQPONMLKJIHGFEDCBA";
+
+    /// <summary>The package to use, with its settings suffix; null if extended dynamic support is off.</summary>
+    internal SharpSeries.HostServer.SqlPackage? SqlPackage
+    {
+        get
+        {
+            if (!ExtendedDynamic) return null;
+            string name = Package.Trim();
+            if (name.Length == 0)
+                throw new ArgumentException("Extended Dynamic needs a Package name in the connection string.");
+            name = (name.Length > 6 ? name[..6] : name).ToUpperInvariant().Replace(' ', '_');
+            bool system = Naming.Trim().Equals("System", StringComparison.OrdinalIgnoreCase);
+            // JTOpen's four suffix characters for this provider's fixed settings: hex
+            // literals as characters (0); commit mode *NONE (0) with ISO dates (5); a
+            // period decimal separator (0), the naming (n) and '-' date separator (1);
+            // ISO times (2) with '.' separator (0).
+            string suffix = new string(new[]
+            {
+                SuffixInvariant[0],
+                SuffixInvariant[(0 << 3) | 5],
+                SuffixInvariant[(0 << 4) | ((system ? 1 : 0) << 3) | 1],
+                SuffixInvariant[(2 << 2) | 0],
+            });
+            return new(name + suffix, PackageLibrary.Trim().ToUpperInvariant());
+        }
+    }
+
+    /// <summary>
+    /// When a statement ignores a cancel (a CL command run through QCMDEXC, such as
+    /// DLYJOB), end its server job with ENDJOB *IMMED once the cancel grace period has
+    /// passed, rather than leave it running (default true). The session is discarded
+    /// either way.
+    /// </summary>
+    public bool CancelEndsJob
+    {
+        get => Flag("Cancel Ends Job", true);
+        set => this["Cancel Ends Job"] = value;
     }
 
     /// <summary>

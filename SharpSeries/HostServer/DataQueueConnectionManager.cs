@@ -20,11 +20,10 @@ public class DataQueueConnectionManager : HostServerSessionBase
     protected override ushort ServerId => DataQueueExecutor.DataQueueServerId;
     protected override string ServiceName => "as-dtaq";
 
-    // IBM's host server port documentation assigns 8474 to as-dtaq (9474 for TLS).
-    // Note: JTOpen's PortMapper default table claims 8472 for the data queue server,
-    // which contradicts IBM's documentation; the mapper resolves the real port at
-    // runtime anyway, so this fallback only matters if the mapper is unreachable.
-    protected override int FallbackPort => 8474;
+    // as-dtaq listens on 8472 (9472 with TLS): IBM's host server port list, JTOpen's
+    // PortMapper defaults and a V7R5 server mapper all agree. 8474 is as-netprt, the
+    // network print server. Used only when the Server Mapper cannot be reached.
+    protected override int FallbackPort => 8472;
 
     // Errors on any request come back as the common reply.
     protected override ushort? AlternateReplyId => DataQueueExecutor.CommonReplyId;

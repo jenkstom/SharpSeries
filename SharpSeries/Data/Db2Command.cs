@@ -105,8 +105,8 @@ public class Db2Command : DbCommand
     }
 
     /// <summary>
-    /// Gets the collection of <see cref="DbParameter"/> objects.
-    /// Parameter substitution currently implements a client-side rewrite of ? markers into formatted literals.
+    /// Gets the collection of <see cref="DbParameter"/> objects, bound in order to the
+    /// statement's <c>?</c> markers on the server (never written into the SQL text).
     /// </summary>
     protected override DbParameterCollection DbParameterCollection => _parameters;
 
@@ -144,12 +144,14 @@ public class Db2Command : DbCommand
 
     /// <summary>
     /// Executes a SQL statement against the connection and returns the number of rows affected.
-    /// Typically used for INSERT, UPDATE, or DELETE statements.
+    /// Typically used for INSERT, UPDATE, DELETE or CALL statements. Output, input/output
+    /// and return-value parameters are set when it returns.
     /// </summary>
     /// <returns>The number of rows affected.</returns>
     /// <exception cref="InvalidOperationException">
     /// Thrown if the connection is missing, closed, or set to read-only mode.
     /// </exception>
+    /// <exception cref="Db2Exception">The server rejected the statement.</exception>
     /// <exception cref="TimeoutException">The statement ran longer than <see cref="CommandTimeout"/>.</exception>
     public override int ExecuteNonQuery() => ExecuteNonQueryAsync(CancellationToken.None).GetAwaiter().GetResult();
 
@@ -157,7 +159,7 @@ public class Db2Command : DbCommand
     /// Asynchronously executes a statement and returns the number of rows affected.
     /// Cancelling the token cancels the statement on the server.
     /// </summary>
-    public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
+    public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
     {
         var db2conn = OpenConnection();
 
@@ -165,8 +167,10 @@ public class Db2Command : DbCommand
         if (db2conn.IsReadOnly)
             throw new InvalidOperationException("Connection is read-only. ExecuteNonQuery is not allowed.");
 
-        string sql = ResolveSql();
-        return RunAsync(db2conn, (manager, ct) => manager.ExecuteSqlAsync(sql, ct), cancellationToken);
+        var statement = ResolveStatement();
+        var outcome = await RunAsync(db2conn, (manager, ct) => manager.ExecuteAsync(statement.Sql, statement.Bound, ct), cancellationToken).ConfigureAwait(false);
+        statement.ApplyOutputs(outcome);
+        return outcome.RowsAffected;
     }
 
     /// <summary>
@@ -188,14 +192,14 @@ public class Db2Command : DbCommand
     }
 
     /// <summary>
-    /// Checks that the command can run: an open connection, and (with parameters) as many
-    /// parameter markers as parameters. Statements are prepared by the server each time
-    /// they run; there is no separate server-side prepared statement to create here.
+    /// Checks that the command can run: an open connection, and as many parameter markers
+    /// as input and output parameters. The server prepares the statement each time it
+    /// runs (with extended dynamic support it reuses the SQL package's copy).
     /// </summary>
     public override void Prepare()
     {
         OpenConnection();
-        ResolveSql();
+        ResolveStatement();
     }
 
     /// <summary>
@@ -219,19 +223,44 @@ public class Db2Command : DbCommand
 
     /// <summary>
     /// Asynchronously opens the query and returns a reader over its rows. Cancelling the
-    /// token cancels the query on the server.
+    /// token cancels the query on the server, and <see cref="CommandTimeout"/> applies to
+    /// opening it and to each later fetch of rows.
     /// </summary>
+    /// <remarks>
+    /// On a read-only connection the query runs inside a unit of work under commitment
+    /// control that is rolled back when the reader closes. So a function the query calls
+    /// cannot keep a change to a journaled table, and fails (SQL7008) changing a table
+    /// that is not journaled. Programs that write without commitment control (native
+    /// I/O in an external function, for example) are beyond its reach: restrict those
+    /// with object authority on the server.
+    /// </remarks>
     protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
     {
         var db2conn = OpenConnection();
-        string sql = ResolveSql();
+        var statement = ResolveStatement();
+        string sql = statement.Sql;
 
         if (db2conn.IsReadOnly && !IsReadOnlyQuery(sql))
             throw new InvalidOperationException("Connection is read-only. Only a single SELECT, VALUES or WITH query that does not change data is allowed.");
 
         var manager = db2conn.HostServerManager!;
-        var res = await RunAsync(db2conn, (m, ct) => m.OpenQueryAsync(sql, ct), cancellationToken).ConfigureAwait(false);
-        return new Db2DataReader(res, manager);
+
+        // A procedure call returns no result set here: run it, and return an empty reader.
+        if (SharpSeries.HostServer.HostServerConnectionManager.StatementTypeOf(sql) == SharpSeries.HostServer.QueryExecutor.StatementTypeCall)
+        {
+            var outcome = await RunAsync(db2conn, (m, ct) => m.ExecuteAsync(sql, statement.Bound, ct), cancellationToken).ConfigureAwait(false);
+            statement.ApplyOutputs(outcome);
+            return new Db2DataReader(new SharpSeries.HostServer.QueryResult { IsLastBlock = true });
+        }
+
+        bool guard = db2conn.IsReadOnly && !manager.InTransaction;
+        if (guard && !manager.UnderCommitmentControl)
+            await RunAsync(db2conn, async (m, ct) => { await m.StartReadOnlyUnitOfWorkAsync(ct).ConfigureAwait(false); return 0; }, cancellationToken).ConfigureAwait(false);
+
+        var res = await RunAsync(db2conn, (m, ct) => m.OpenQueryAsync(sql, statement.Bound, ct), cancellationToken).ConfigureAwait(false);
+        return new Db2DataReader(res, manager, cursorName: null,
+            runner: (operation, ct) => RunAsync(db2conn, operation, ct),
+            rollbackOnClose: guard);
     }
 
     private Db2Connection OpenConnection()
@@ -247,12 +276,15 @@ public class Db2Command : DbCommand
     /// Runs one server operation under <see cref="CommandTimeout"/> and the caller's token.
     /// Either one first cancels the statement on the server, which answers with an error
     /// and leaves the session usable. If no reply comes within a grace period the wait is
-    /// abandoned, which marks the session broken.
+    /// abandoned, which marks the session broken, and (unless "Cancel Ends Job" is off)
+    /// the server job is ended so a statement that ignores cancels, such as a CL command
+    /// run through QCMDEXC, does not run on.
     /// </summary>
     private async Task<T> RunAsync<T>(Db2Connection connection, Func<SharpSeries.HostServer.HostServerConnectionManager, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var manager = connection.HostServerManager!;
+        var manager = connection.HostServerManager
+            ?? throw new InvalidOperationException("The connection this command or reader belongs to has been closed.");
 
         using var abandon = new CancellationTokenSource();
         int reason = 0; // 1 = timed out, 2 = cancelled by the caller
@@ -266,6 +298,17 @@ public class Db2Command : DbCommand
                 try { abandon.CancelAfter(CancelGrace); } catch (ObjectDisposedException) { }
             });
         }
+
+        // The statement ignored the cancel: end its server job rather than leave it running.
+        using var stuck = abandon.Token.Register(() =>
+        {
+            if (!connection.CancelEndsJob) return;
+            _ = Task.Run(async () =>
+            {
+                try { await connection.EndServerJobAsync(manager).ConfigureAwait(false); }
+                catch (Exception ex) { SharpSeries.Logging.Db2Logger.Warn($"[{nameof(Db2Command)}] Could not end the server job of a statement that ignored a cancel: {ex.Message}"); }
+            });
+        });
 
         using var timer = _commandTimeout > 0
             ? new Timer(_ => Trigger(1), null, TimeSpan.FromSeconds(_commandTimeout), Timeout.InfiniteTimeSpan)
@@ -292,58 +335,88 @@ public class Db2Command : DbCommand
     }
 
     /// <summary>
-    /// Computes the final SQL string to send to the host server.
-    /// Handles <see cref="CommandType.StoredProcedure"/> conversion, checks for parameters, 
-    /// and invokes <see cref="SubstituteParameters"/> if parameters are present.
+    /// A statement ready to send: its SQL text and the parameters bound to its markers,
+    /// in order. A <see cref="ParameterDirection.ReturnValue"/> parameter has no marker;
+    /// it receives a procedure's RETURN value.
     /// </summary>
-    private string ResolveSql()
+    private sealed record Statement(string Sql, IReadOnlyList<DbParameter> Bound, DbParameter? ReturnValue)
     {
-        string sql = _commandText;
-
-        // If defined as StoredProcedure, wrap the text into standard CALL syntax
-        if (_commandType == CommandType.StoredProcedure)
+        public void ApplyOutputs(SharpSeries.HostServer.StatementOutcome outcome)
         {
-            if (_parameters.Count > 0)
-                sql = $"CALL {sql}({string.Join(", ", Enumerable.Range(0, _parameters.Count).Select(_ => "?"))})";
-            else
-                sql = $"CALL {sql}()";
+            if (ReturnValue != null)
+                ReturnValue.Value = outcome.ReturnStatus;
+
+            var outputs = outcome.Outputs;
+            if (outputs == null || outputs.Rows.Count == 0) return;
+            var row = outputs.Rows[0];
+            var indicators = outputs.NullIndicators.Count > 0 ? outputs.NullIndicators[0] : null;
+            int offset = 0;
+            for (int i = 0; i < Bound.Count && i < outputs.Columns.Count; i++)
+            {
+                var col = outputs.Columns[i];
+                var parameter = Bound[i];
+                if (parameter.Direction is ParameterDirection.Output or ParameterDirection.InputOutput)
+                {
+                    bool isNull = indicators != null && i < indicators.Length && indicators[i] < 0;
+                    parameter.Value = isNull || offset + col.Length > row.Length
+                        ? DBNull.Value
+                        : SharpSeries.Types.ColumnDecoder.Decode(col, row.AsSpan(offset, col.Length));
+                }
+                offset += col.Length;
+            }
         }
-
-        // Fast path: if no parameters, return plain text
-        if (_parameters.Count == 0)
-            return sql;
-
-        // Otherwise inject parameters inline
-        var parameters = new DbParameter[_parameters.Count];
-        for (int i = 0; i < parameters.Length; i++)
-            parameters[i] = _parameters[i];
-        return SubstituteParameters(sql, parameters);
     }
 
     /// <summary>
-    /// Replaces each <c>?</c> parameter marker in <paramref name="sql"/> with a SQL literal
-    /// for the matching parameter value. Markers inside string literals, delimited
-    /// identifiers ("..."), line comments (-- ...) and block comments (/* ... */) are left alone.
-    /// Throws when the number of markers differs from the number of parameters, rather
-    /// than silently sending a statement that does not mean what the caller wrote.
-    /// NOTE: This is client-side substitution, not server-side binding. String values are
-    /// escaped with <see cref="QuoteString"/>, and the statement text is sent to the server
-    /// as UTF-16 so no client-side code page conversion can alter the escaped literal.
+    /// Works out the statement to send. A <see cref="CommandType.StoredProcedure"/> becomes
+    /// <c>CALL name(?, ...)</c> with one marker per non-return-value parameter. The number
+    /// of <c>?</c> markers (outside literals, delimited identifiers and comments) must
+    /// match the number of parameters; parameter values are bound on the server.
     /// </summary>
-    internal static string SubstituteParameters(string sql, IReadOnlyList<DbParameter> parameters)
+    private Statement ResolveStatement()
     {
-        var result = new StringBuilder(sql.Length + parameters.Count * 32);
-        int paramIndex = 0;
-        int i = 0;
+        string sql = _commandText;
+        var bound = new List<DbParameter>(_parameters.Count);
+        DbParameter? returnValue = null;
+        for (int i = 0; i < _parameters.Count; i++)
+        {
+            var parameter = _parameters[i];
+            if (parameter.Direction == ParameterDirection.ReturnValue)
+            {
+                if (returnValue != null)
+                    throw new InvalidOperationException("A command can have only one ReturnValue parameter.");
+                returnValue = parameter;
+            }
+            else
+            {
+                bound.Add(parameter);
+            }
+        }
 
-        while (i < sql.Length)
+        if (_commandType == CommandType.StoredProcedure)
+            sql = $"CALL {sql}({string.Join(", ", Enumerable.Repeat("?", bound.Count))})";
+
+        int markers = CountParameterMarkers(sql);
+        if (markers != bound.Count)
+            throw new InvalidOperationException($"The command text has {markers} parameter marker(s) but {bound.Count} parameter(s) were supplied.");
+
+        return new Statement(sql, bound, returnValue);
+    }
+
+    /// <summary>
+    /// Counts the <c>?</c> parameter markers in a statement, ignoring any inside string
+    /// literals, delimited identifiers ("...") and comments. Throws for an unterminated
+    /// literal, identifier or block comment.
+    /// </summary>
+    internal static int CountParameterMarkers(string sql)
+    {
+        int count = 0;
+        for (int i = 0; i < sql.Length;)
         {
             char c = sql[i];
-
             if (c == '\'' || c == '"')
             {
-                // String literal or delimited identifier: copy through to the matching
-                // closing delimiter. A doubled delimiter ('' or "") is an escaped one.
+                // A doubled delimiter ('' or "") is an escaped one.
                 int close = i + 1;
                 while (close < sql.Length)
                 {
@@ -356,171 +429,44 @@ public class Db2Command : DbCommand
                 }
                 if (close >= sql.Length)
                     throw new InvalidOperationException($"The command text has an unterminated {(c == '\'' ? "string literal" : "delimited identifier")}.");
-                result.Append(sql, i, close - i + 1);
                 i = close + 1;
             }
             else if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
             {
-                // Line comment: runs to the end of the line.
                 int end = sql.IndexOfAny(new[] { '\r', '\n' }, i);
-                if (end < 0) end = sql.Length;
-                result.Append(sql, i, end - i);
-                i = end;
+                i = end < 0 ? sql.Length : end;
             }
             else if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
             {
-                // Block comment.
                 int end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
                 if (end < 0)
                     throw new InvalidOperationException("The command text has an unterminated /* comment.");
-                result.Append(sql, i, end + 2 - i);
                 i = end + 2;
-            }
-            else if (c == '?')
-            {
-                if (paramIndex >= parameters.Count)
-                    throw new InvalidOperationException($"The command text has more parameter markers than the {parameters.Count} parameter(s) supplied.");
-                result.Append(FormatParameterValue(parameters[paramIndex]));
-                paramIndex++;
-                i++;
             }
             else
             {
-                result.Append(c);
+                if (c == '?') count++;
                 i++;
             }
         }
-
-        if (paramIndex != parameters.Count)
-            throw new InvalidOperationException($"The command text has {paramIndex} parameter marker(s) but {parameters.Count} parameter(s) were supplied.");
-
-        return result.ToString();
+        return count;
     }
 
     /// <summary>
     /// Decides whether a statement only reads data, for read-only connections: it must be
     /// a single SELECT, VALUES or WITH query with no data-change table reference
     /// (SELECT ... FROM FINAL/NEW/OLD TABLE (INSERT ...)). Literals, delimited identifiers
-    /// and comments are ignored. Functions or procedures with side effects that a query
-    /// calls cannot be detected; restrict those with object authority on the server.
+    /// and comments are ignored. What functions the query calls do is caught on the server
+    /// instead: see <see cref="ExecuteDbDataReaderAsync"/>.
     /// </summary>
     internal static bool IsReadOnlyQuery(string sql)
     {
-        // Mask literals, delimited identifiers and comments so their contents cannot match.
-        var masked = new StringBuilder(sql.Length);
-        for (int i = 0; i < sql.Length;)
-        {
-            char c = sql[i];
-            if (c == '\'' || c == '"')
-            {
-                int close = i + 1;
-                while (close < sql.Length && !(sql[close] == c && !(close + 1 < sql.Length && sql[close + 1] == c)))
-                    close += sql[close] == c ? 2 : 1;
-                masked.Append(c == '"' ? " X " : " '' ");
-                i = Math.Min(close + 1, sql.Length);
-            }
-            else if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
-            {
-                int end = sql.IndexOfAny(new[] { '\r', '\n' }, i);
-                i = end < 0 ? sql.Length : end;
-                masked.Append(' ');
-            }
-            else if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
-            {
-                int end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
-                i = end < 0 ? sql.Length : end + 2;
-                masked.Append(' ');
-            }
-            else
-            {
-                masked.Append(char.ToUpperInvariant(c));
-                i++;
-            }
-        }
-
-        string text = masked.ToString().Trim().TrimEnd(';').TrimEnd();
+        string text = SharpSeries.HostServer.SqlText.Mask(sql).TrimEnd(';').TrimEnd();
         if (text.Contains(';')) return false; // more than one statement
 
         string start = text.TrimStart('(', ' ', '\t', '\r', '\n');
         bool isQuery = System.Text.RegularExpressions.Regex.IsMatch(start, @"^(SELECT|VALUES|WITH)\b");
         bool changesData = System.Text.RegularExpressions.Regex.IsMatch(text, @"\b(FINAL|NEW|OLD)\s+TABLE\s*\(");
         return isQuery && !changesData;
-    }
-
-    /// <summary>
-    /// Characters other than the ASCII apostrophe that Unicode compatibility normalization
-    /// (NFKC) folds into an apostrophe. A converter on either side of the wire may turn
-    /// one of these into a real apostrophe after escaping, ending the literal early
-    /// (CCSID 37 best-fit maps U+FF07 to 0x7D, for example). They are escaped like an
-    /// apostrophe. The unit tests check this list against a full scan of the BMP.
-    /// </summary>
-    internal static readonly char[] ApostropheLookalikes = { '\uFF07' };
-
-    /// <summary>
-    /// Formats a string as a single-quoted SQL literal. Apostrophes are doubled, and
-    /// apostrophe lookalikes are replaced by an escaped apostrophe ('').
-    /// </summary>
-    internal static string QuoteString(string value)
-    {
-        var sb = new StringBuilder(value.Length + 2);
-        sb.Append('\'');
-        foreach (char ch in value)
-        {
-            if (ch == '\'' || Array.IndexOf(ApostropheLookalikes, ch) >= 0)
-                sb.Append("''");
-            else
-                sb.Append(ch);
-        }
-        sb.Append('\'');
-        return sb.ToString();
-    }
-
-    /// <summary>
-    /// Converts a .NET object value found in a <see cref="DbParameter"/> into 
-    /// its Db2 SQL literal, including proper escaping for strings and dates.
-    /// Every format is culture-invariant.
-    /// </summary>
-    internal static string FormatParameterValue(DbParameter param)
-    {
-        if (param.Value == null || param.Value == DBNull.Value)
-            return "NULL";
-
-        var inv = CultureInfo.InvariantCulture;
-        var val = param.Value;
-
-        switch (val)
-        {
-            case string s: return QuoteString(s);
-            case char ch: return QuoteString(ch.ToString());
-            case int i: return i.ToString(inv);
-            case long l: return l.ToString(inv);
-            case short sh: return sh.ToString(inv);
-            case byte by: return by.ToString(inv);
-            case sbyte sb: return sb.ToString(inv);
-            case ushort us: return us.ToString(inv);
-            case uint ui: return ui.ToString(inv);
-            case ulong ul: return ul.ToString(inv);
-            case decimal d: return d.ToString(inv);
-            case double dbl:
-                if (!double.IsFinite(dbl)) throw new ArgumentException($"Parameter value {dbl} cannot be sent to Db2.", param.ParameterName);
-                return dbl.ToString("R", inv);
-            case float f:
-                if (!float.IsFinite(f)) throw new ArgumentException($"Parameter value {f} cannot be sent to Db2.", param.ParameterName);
-                return f.ToString("R", inv);
-            case bool b: return b ? "'1'" : "'0'"; // Db2 generally treats boolean-like fields as single char or int 1/0
-            case DateTime dt:
-                if (param.DbType == DbType.Date)
-                    return "'" + dt.ToString("yyyy-MM-dd", inv) + "'";
-                if (param.DbType == DbType.Time)
-                    return "'" + dt.ToString("HH.mm.ss", inv) + "'";
-                return "'" + dt.ToString("yyyy-MM-dd-HH.mm.ss.ffffff", inv) + "'";
-            case DateOnly date: return "'" + date.ToString("yyyy-MM-dd", inv) + "'";
-            case TimeOnly time: return "'" + time.ToString("HH.mm.ss", inv) + "'";
-            case byte[] bytes: return "X'" + Convert.ToHexString(bytes) + "'"; // Hexadecimal literals
-            case Guid g: return "'" + g.ToString() + "'";
-        }
-
-        // Fallback for custom or unknown types: an invariant-culture string, escaped.
-        return QuoteString(Convert.ToString(val, inv) ?? string.Empty);
     }
 }

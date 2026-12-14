@@ -122,7 +122,9 @@ public class Db2Connection : DbConnection
     /// cursors and statements left open by unclosed readers are released, and an active
     /// transaction is rolled back so the next user never inherits uncommitted work.
     /// A session that cannot be cleaned, or whose connection failed, is disconnected
-    /// instead of pooled. Readers still open on this connection stop working.
+    /// instead of pooled. So is one a statement may have changed for its next user
+    /// (SET SCHEMA, SET PATH, a CL command through QCMDEXC, QTEMP objects, global
+    /// temporary tables): the next Open then gets a fresh server job. Readers still open on this connection stop working.
     /// </summary>
     public override void Close()
     {
@@ -133,7 +135,7 @@ public class Db2Connection : DbConnection
         HostServerManager = null;
         _activeTransaction = null;
 
-        bool reusable = _connectionStringBuilder.Pooling && !manager.IsBroken;
+        bool reusable = _connectionStringBuilder.Pooling && !manager.IsBroken && !manager.SessionStateChanged;
         if (reusable)
         {
             try
@@ -237,7 +239,7 @@ public class Db2Connection : DbConnection
         if (b.ConnectionTimeout > 0)
             timeout.CancelAfter(TimeSpan.FromSeconds(b.ConnectionTimeout));
 
-        var canceller = await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token).ConfigureAwait(false);
+        var canceller = await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token, SideSessionOptions).ConfigureAwait(false);
         try
         {
             await canceller.CancelJobStatementAsync(job, timeout.Token).ConfigureAwait(false);
@@ -246,6 +248,38 @@ public class Db2Connection : DbConnection
         finally
         {
             canceller.Disconnect();
+        }
+    }
+
+    // A short-lived session for cancel and end-job requests: same server, port and TLS.
+    private SharpSeries.HostServer.ConnectOptions SideSessionOptions => new() { Tls = _connectionStringBuilder.TlsOptions };
+
+    /// <summary>Whether a stuck statement's server job is ended (see <see cref="Db2ConnectionStringBuilder.CancelEndsJob"/>).</summary>
+    internal bool CancelEndsJob => _connectionStringBuilder.CancelEndsJob;
+
+    /// <summary>
+    /// Ends the server job of <paramref name="manager"/> (ENDJOB *IMMED) from a short-lived
+    /// second session: for a statement that ignored a cancel, such as a CL command run
+    /// through QCMDEXC. The session is broken afterwards and is never pooled.
+    /// </summary>
+    internal async Task<bool> EndServerJobAsync(SharpSeries.HostServer.HostServerConnectionManager manager, CancellationToken cancellationToken = default)
+    {
+        string? job = manager.ServerJobIdentifier;
+        if (job == null) return false;
+
+        var b = _connectionStringBuilder;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (b.ConnectionTimeout > 0)
+            timeout.CancelAfter(TimeSpan.FromSeconds(b.ConnectionTimeout));
+
+        var ender = await SharpSeries.Pool.ConnectionPool.CreateAsync(b.Server, b.Port, b.UserID, b.Password, timeout.Token, SideSessionOptions).ConfigureAwait(false);
+        try
+        {
+            return await ender.EndJobAsync(job, timeout.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ender.Disconnect();
         }
     }
 

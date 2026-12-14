@@ -9,10 +9,15 @@ namespace SharpSeries.Types;
 public static class DecFloatConverter
 {
     /// <summary>
-    /// Decodes an 8-byte decimal64 or 16-byte decimal128 into a <see cref="decimal"/>.
-    /// Infinity, NaN, and values outside decimal's range throw <see cref="OverflowException"/>.
+    /// Decodes an 8-byte decimal64 or 16-byte decimal128 into a <see cref="decimal"/>,
+    /// rounding places decimal cannot hold. NaN, infinity and values whose integer part is
+    /// outside decimal's range throw <see cref="OverflowException"/>; <see cref="ReadExact"/>
+    /// returns those faithfully.
     /// </summary>
-    public static decimal Read(ReadOnlySpan<byte> source)
+    public static decimal Read(ReadOnlySpan<byte> source) => ReadExact(source).ToDecimal();
+
+    /// <summary>Decodes an 8-byte decimal64 or 16-byte decimal128 exactly, including NaN and infinities.</summary>
+    public static Db2Decimal ReadExact(ReadOnlySpan<byte> source)
     {
         var (exponentContinuationBits, bias) = source.Length switch
         {
@@ -27,8 +32,10 @@ public static class DecFloatConverter
 
         bool negative = (source[0] & 0x80) != 0;
         int combination = (source[0] >> 2) & 0x1F;
-        if ((combination & 0x1E) == 0x1E)
-            throw new OverflowException(combination == 0x1E ? "DECFLOAT value is infinite." : "DECFLOAT value is NaN.");
+        if (combination == 0x1E)
+            return negative ? Db2Decimal.NegativeInfinity : Db2Decimal.PositiveInfinity;
+        if (combination == 0x1F)
+            return Db2Decimal.NaN;
 
         int exponentHigh, mostSignificantDigit;
         if ((combination & 0x18) == 0x18)
@@ -49,7 +56,7 @@ public static class DecFloatConverter
         for (int shift = coefficientBits - 10; shift >= 0; shift -= 10)
             coefficient = coefficient * 1000 + DecodeDeclet((int)((bits >> shift) & 0x3FF));
 
-        return DecimalConverter.ToDecimal(coefficient, negative, -exponent);
+        return new Db2Decimal(coefficient, -exponent, negative);
     }
 
     /// <summary>Decodes one 10-bit DPD declet into a number from 0 to 999.</summary>

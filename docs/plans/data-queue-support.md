@@ -35,7 +35,7 @@ program-call, or `QCMDEXC` functionality anywhere in the codebase.
 | Fact | Value | Notes |
 |---|---|---|
 | Service name | `as-dtaq` | Registered with the server mapper on port 449 |
-| Default port | **8474** (SSL 9474) | Fallback when the mapper is unreachable, mirroring the existing 8471 fallback |
+| Default port | **8472** (SSL 9472) | Fallback when the mapper is unreachable, mirroring the existing 8471 fallback |
 | Server jobs | `QZHQSSRV` prestart jobs (QUSRWRK) | Started by `STRHOSTSVR *DTAQ` |
 | Host-server ID | **`0xE007`** | JTOpen `AS400Server.getServerId()`: `as-dtaq` → 0xE007. (The 0xE005 figure from secondary sources is wrong — that is the database NDB server variant.) Verified against JTOpen source during implementation |
 | Authentication | Same `0x7001` seed exchange + `0x7002` start-server challenge as the DB server | Already implemented and reusable verbatim |
@@ -121,7 +121,7 @@ behave exactly as before.
 
 1. **`SharpSeries/HostServer/DataQueueConnectionManager.cs`**
    (`: HostServerSessionBase`): `ServerId = 0xE005`, `ServiceName = "as-dtaq"`,
-   `FallbackPort = 8474`. No other connection logic needed — auth comes from the base.
+   `FallbackPort = 8472`. No other connection logic needed — auth comes from the base.
 2. **`SharpSeries/HostServer/DataQueueExecutor.cs`** — static packet
    writers/parsers in the `QueryExecutor` style:
    - `WriteEntryRequest` (queue name + library + optional sender info + data),
@@ -316,10 +316,9 @@ changed (or were confirmed) during implementation:
   reply as text, so it silently always fell back to the hardcoded port (8471, which
   masked the bug). The generalized `ResolveServicePortAsync` fixes this for all
   services; the fallback remains for unreachable mappers.
-- **Fallback port discrepancy:** JTOpen's `PortMapper` default table lists 8472 for the
-  data queue server, contradicting IBM's host-server port documentation (as-dtaq =
-  8474). We follow IBM's documentation; the mapper resolves the real port at runtime
-  either way.
+- **Fallback port (resolved):** the plan first used 8474, but that is as-netprt (network
+  print). as-dtaq is 8472 (9472 with TLS), as in JTOpen's `PortMapper` table and as a
+  V7R5 server mapper reports. The mapper resolves the real port at runtime either way.
 - **A mandatory exchange-attributes handshake** (request 0x0000, declaring client
   version 1 = 64K entry support; normal reply 0x8000) must be the first data request
   on a fresh data queue server connection — done automatically by

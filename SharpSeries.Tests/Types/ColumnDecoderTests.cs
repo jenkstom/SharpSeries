@@ -144,13 +144,46 @@ public class ColumnDecoderTests
         Assert.Throws<InvalidDataException>(() => Decode(Col(448, 4, 37), "0009C1C2"));
     }
 
-    [Theory]
-    [InlineData(408)] // CLOB
-    [InlineData(960)] // BLOB locator
-    [InlineData(1234)] // unknown
-    public void UnsupportedTypesSayHowToCastInsteadOfReturningText(int type)
+    [Fact]
+    public void UnknownTypesSayHowToCastInsteadOfReturningText()
     {
-        var ex = Assert.Throws<NotSupportedException>(() => Decode(Col(type, 4, 37), "C1C2C3C4"));
+        var ex = Assert.Throws<NotSupportedException>(() => Decode(Col(1234, 4, 37), "C1C2C3C4"));
         Assert.Contains("CAST", ex.Message);
+    }
+
+    [Fact]
+    public void InlineLobsCarryAFourByteLength()
+    {
+        Assert.Equal(new byte[] { 1, 2 }, Decode(Col(405, 8, 65535), "0000000201020000"));
+        Assert.Equal("AB", Decode(Col(409, 8, 37), "00000002C1C20000"));
+        Assert.Equal("AB", Decode(Col(413, 12, 1200), "00000002004100420000"+"0000"));
+        Assert.Equal("<a/>", Decode(Col(989, 8, 1208), "000000043C612F3E"));
+    }
+
+    [Fact]
+    public void InlineLobLengthBeyondTheFieldIsRejected()
+    {
+        Assert.Throws<InvalidDataException>(() => Decode(Col(409, 6, 37), "00000009C1C2"));
+    }
+
+    [Fact]
+    public void LocatorsAreReadThroughTheGivenReader()
+    {
+        var col = Col(964, 4, 37);
+        int seen = 0;
+        object value = ColumnDecoder.Decode(col, Convert.FromHexString("0000002A"), locator => { seen = locator; return new byte[] { 0xC8, 0xC9 }; });
+        Assert.Equal(42, seen);
+        Assert.Equal("HI", value);
+        Assert.Throws<NotSupportedException>(() => Decode(col, "0000002A"));
+    }
+
+    [Fact]
+    public void LargeDecimalsDecodeExactly()
+    {
+        var col = Col(485, 16, 0);
+        col.Precision = 31;
+        string nines = new string('9', 31) + "F";
+        Assert.Throws<OverflowException>(() => Decode(col, nines));
+        Assert.Equal(new string('9', 31), ColumnDecoder.DecodeExactDecimal(col, Convert.FromHexString(nines)).ToString());
     }
 }

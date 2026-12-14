@@ -43,10 +43,18 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | **Password** | Your IBM i password | (required) |
 | **Naming** | Naming convention: `SQL` (schema.table) or `System` (library/file) | `SQL` |
 | **CCSID** | Character set for data queue entries and keys. SQL ignores it: each result column carries its own CCSID. | `37` (US English) |
-| **Read Only** | Set to `true` to open the connection in read-only mode. `ExecuteNonQuery` is refused, and `ExecuteReader` / `ExecuteScalar` accept only a single SELECT, VALUES or WITH query with no data-change table reference (`FINAL TABLE (INSERT ...)`). CALL is refused. The driver cannot see side effects inside functions a query calls; use object authority on the server for those. | `false` |
+| **Read Only** | Set to `true` to open the connection in read-only mode. `ExecuteNonQuery` is refused, and `ExecuteReader` / `ExecuteScalar` accept only a single SELECT, VALUES or WITH query with no data-change table reference (`FINAL TABLE (INSERT ...)`). CALL is refused. Queries also run under commitment control and are rolled back when the reader closes, which catches most changes made by functions a query calls (see [Read-only connections](#read-only-connections)). | `false` |
 | **Pooling** | Reuse signed-on sessions. With `false`, every `Open` signs on and every `Close` signs off. | `true` |
 | **Max Pool Size** | Most sessions open at once for this connection string, in use or idle. `Open` waits for one to come free. | `100` |
 | **Connection Timeout** | Seconds `Open` may take, covering both the wait for a pooled session and signing on. `0` waits indefinitely. Throws `TimeoutException`. | `30` |
+| **Encrypt** (or **SSL**, **Secure**) | Encrypt the connection with TLS, using the host servers' secure ports (`as-database-s`, normally 9471; `as-dtaq-s`, 9472). The server needs a certificate assigned to its host servers in Digital Certificate Manager. See [TLS](#tls). | `false` |
+| **TrustServerCertificate** | With `Encrypt`, accept any server certificate. Only for test systems with self-signed certificates: the traffic is encrypted but the server is not authenticated. | `false` |
+| **LOB Threshold** | BLOB, CLOB, DBCLOB and XML values up to this many bytes arrive with their row; larger ones are read from the server when you ask for the value. 0 to 15728640. | `15728640` |
+| **Extended Dynamic** | Keep prepared statements in an SQL package on the server, as JTOpen's `extended dynamic`. Needs `Package`. See [SQL Packages](#sql-packages). | `false` |
+| **Package** | SQL package name, up to 6 characters. Four characters describing the connection's settings are added, as JTOpen and ODBC do. | (empty) |
+| **Package Library** | Library for the SQL package. | `QGPL` |
+| **Package Criteria** | `default`: keep statements with parameter markers, and INSERT ... SELECT. `select`: also every SELECT. | `default` |
+| **Cancel Ends Job** | When a statement ignores a cancel (a CL command through QCMDEXC), end its server job with ENDJOB \*IMMED after the 10-second grace period. | `true` |
 
 **Example:**
 ```text
@@ -94,6 +102,12 @@ string. The pool only hands out sessions it can trust:
   connection per thread.
 - **Readers belong to their connection.** After the connection closes, its readers stop
   working: `Read()` throws.
+- **No inherited session state.** A session on which a statement may have changed state
+  for the next user is disconnected instead of pooled: SET SCHEMA, SET PATH and other
+  `SET` statements (except SET TRANSACTION), CL commands through `QSYS2.QCMDEXC`
+  (library list, job attributes, overrides), `DECLARE GLOBAL TEMPORARY TABLE`, and DDL
+  naming QTEMP. The next `Open` gets a fresh server job. Procedures that change these
+  internally cannot be seen; avoid them on pooled connections, or set `Pooling=false`.
 
 ---
 
@@ -109,6 +123,72 @@ int rowsAffected = command.ExecuteNonQuery();
 Console.WriteLine($"{rowsAffected} rows updated.");
 ```
 
+### Parameters
+
+Use `?` markers and add one parameter per marker, in order. Values are bound on the
+server and never become part of the SQL text, so no escaping is needed and quotes,
+semicolons or comment markers in a value are just data.
+
+```csharp
+using var command = connection.CreateCommand();
+command.CommandText = "SELECT NAME FROM MYLIB.CUSTOMERS WHERE ID = ? AND STATUS = ?";
+command.Parameters.Add(new Db2Parameter { Value = 123 });
+command.Parameters.Add(new Db2Parameter { Value = "ACTIVE" });
+```
+
+A value is sent in the type of its .NET value and the server converts it to the
+column's type, as for any host variable: strings as UTF-16 (DBCLOB beyond 16,370
+characters), integers, `decimal` as DECIMAL(31), `double`, `DateTime` / `DateOnly` /
+`TimeOnly` / `TimeSpan` / `DateTimeOffset` as ISO text, `byte[]` as VARBINARY (BLOB
+beyond 32,739 bytes), `bool` as SMALLINT 1/0 (which BOOLEAN, numeric and character
+columns accept), `Guid` as text. A null value (`null` or `DBNull.Value`) takes its type
+from `DbType`. The number of markers must match the number of parameters; markers inside
+literals, delimited identifiers and comments do not count.
+
+A string stored in an EBCDIC column goes through the server's conversion from UTF-16 to
+the column's CCSID. Characters the CCSID cannot hold are replaced, or mapped to a
+look-alike (CCSID 37 stores a full-width apostrophe as `'`).
+
+### Stored Procedures and Output Parameters
+
+`Output` and `InputOutput` parameters receive their values when the call returns, and a
+`ReturnValue` parameter (which has no marker) receives the procedure's `RETURN` value.
+`CommandType.StoredProcedure` writes the `CALL` for you:
+
+```csharp
+using var command = connection.CreateCommand();
+command.CommandType = CommandType.StoredProcedure;
+command.CommandText = "MYLIB.GET_BALANCE";          // CALL MYLIB.GET_BALANCE(?, ?)
+var status = new Db2Parameter { Direction = ParameterDirection.ReturnValue };
+var balance = new Db2Parameter { Direction = ParameterDirection.Output };
+command.Parameters.Add(status);
+command.Parameters.Add(new Db2Parameter { Value = 123 });
+command.Parameters.Add(balance);
+command.ExecuteNonQuery();
+Console.WriteLine($"{balance.Value} (status {status.Value})");
+```
+
+Output values come back in the parameter's declared SQL type. Result sets returned by a
+procedure are not read: `ExecuteReader` on a CALL runs it and returns an empty reader.
+
+### Errors
+
+A statement the server rejects throws `Db2Exception` (a `DbException`) carrying the
+server's diagnostics: `SqlState`, `SqlCode`, `MessageId` (such as `SQL0204`), the
+first-level text as the message and `SecondLevelText` with cause and recovery.
+`IsTransient` is true for lock timeouts and deadlocks (SQLCODE -911, -913, -904).
+
+```csharp
+try { command.ExecuteNonQuery(); }
+catch (Db2Exception ex) when (ex.SqlState == "23505")
+{
+    Console.WriteLine($"Duplicate key: {ex.Message}");
+}
+```
+
+The connection stays usable after a `Db2Exception`. Outside a transaction the failed
+statement is rolled back; inside one, the transaction is left for you to roll back.
+
 ### ExecuteScalar — Return a Single Value
 
 ```csharp
@@ -122,7 +202,9 @@ Console.WriteLine($"Total customers: {result}");
 ### Timeouts and Cancelling
 
 `CommandTimeout` (seconds, default 30, `0` for none) limits how long `ExecuteNonQuery`,
-`ExecuteScalar` and `ExecuteReader` (up to the first block of rows) may run. When it
+`ExecuteScalar` and `ExecuteReader` may run, and applies again to each later request a
+reader makes: every block of rows `Read()` fetches and every LOB value read through a
+locator. When it
 expires the driver asks the server to cancel the statement, as JTOpen does, over a short
 second connection that names the server job running it. The statement ends with
 SQL0952, the command throws `TimeoutException`, and the connection stays usable.
@@ -130,8 +212,12 @@ SQL0952, the command throws `TimeoutException`, and the connection stays usable.
 `Cancel()` (from another thread) and cancelling the token of an `...Async` call do the
 same; the command then throws the server's error, or `OperationCanceledException` for a
 token. Work the server cannot interrupt, such as a CL command run through
-`QSYS2.QCMDEXC`, is waited for 10 more seconds. After that the driver gives up on the
-session, closes the connection's session rather than pooling it, and throws.
+`QSYS2.QCMDEXC` (`DLYJOB`, a long `CPYF`), is waited for 10 more seconds. After that the
+driver gives up on the session, which is discarded rather than pooled, and ends the
+server job with `ENDJOB OPTION(*IMMED)` so the command stops too. That needs the
+authority to end the job (it runs as QUSER; \*JOBCTL special authority is enough); if
+the server refuses, a warning is logged and the job runs on until the command ends. Set
+`Cancel Ends Job=false` to leave such jobs running.
 
 Statements are prepared by the server each time they run. `Prepare()` only checks that the
 connection is open and the parameters match the markers.
@@ -160,8 +246,9 @@ using (var reader = command.ExecuteReader())
 
 `GetValue` returns the following .NET types. A value the driver cannot represent exactly
 throws instead of coming back wrong: an `OverflowException` for numbers that do not fit a
-`decimal`, an `InvalidDataException` for malformed data, and a `NotSupportedException`
-(naming a CAST that works) for types it cannot read.
+`decimal` (read them as described below), an `InvalidDataException` for malformed data,
+and a `NotSupportedException` (naming a CAST that works) for types it cannot read, such
+as DATALINK.
 
 | Db2 type | .NET type | Notes |
 |----------|-----------|-------|
@@ -169,15 +256,42 @@ throws instead of coming back wrong: an `OverflowException` for numbers that do 
 | CHAR / VARCHAR FOR BIT DATA, BINARY, VARBINARY, ROWID | `byte[]` | |
 | SMALLINT, INTEGER, BIGINT | `short`, `int`, `long` | |
 | REAL, DOUBLE | `float`, `double` | |
-| DECIMAL, NUMERIC, DECFLOAT | `decimal` | Exact. Values beyond 28-29 significant digits throw `OverflowException`; CAST them to VARCHAR in the query. |
+| DECIMAL, NUMERIC, DECFLOAT | `decimal` | Digits beyond `decimal`'s 28-29 are rounded (half away from zero). A whole part too large for `decimal`, and DECFLOAT NaN or infinity, throw `OverflowException`: read those with `GetFieldValue<Db2Decimal>`. |
 | DATE, TIMESTAMP | `DateTime` | TIMESTAMP fractions beyond 7 digits are truncated to .NET's 100 ns resolution. |
 | TIME | `TimeSpan` | |
 | BOOLEAN | `bool` | |
-| BLOB, CLOB, DBCLOB, XML | (not supported) | Throws `NotSupportedException`. CAST them, e.g. `CAST(NOTES AS VARCHAR(32000))`. |
+| BLOB | `byte[]` | |
+| CLOB, DBCLOB, XML | `string` | A CLOB with CCSID 65535 is `byte[]`. |
 
 When it signs on, the connection asks the server for ISO dates and times, so results
 never depend on the job's date format, which may otherwise be a two-digit-year `*MDY`. It
-also asks for the super extended data formats and declares BOOLEAN support, as JTOpen does.
+also asks for the super extended data formats and, once the server has named its
+release, declares the client capabilities that release understands, as JTOpen does
+(BOOLEAN and 128-byte names from V7R5, the V7R1 set for V7R1 to V7R4, and so on).
+
+### Large Decimals
+
+DECIMAL and NUMERIC hold up to 63 digits and DECFLOAT(34) 34 digits with a large
+exponent; `decimal` holds 28-29. For those, read the exact value:
+
+```csharp
+Db2Decimal exact = reader.GetFieldValue<Db2Decimal>(0);   // or reader.GetDb2Decimal(0)
+string text = exact.ToString();                            // "9999999999999999999999999999999"
+BigInteger whole = reader.GetFieldValue<BigInteger>(0);    // whole numbers
+double approximate = reader.GetDouble(0);
+```
+
+`GetString` returns the exact digits too. `Db2Decimal` also represents DECFLOAT's NaN
+and infinities (`IsNaN`, `IsInfinity`), and converts to `decimal` with `(decimal)value`
+or `ToDecimal()` when it fits.
+
+### LOBs
+
+BLOB, CLOB, DBCLOB and XML values up to the `LOB Threshold` (15 MB by default) arrive with
+their row. Larger ones arrive as locators, and the value is read from the server, in
+4 MB pieces, when you call `GetValue`, `GetString` or `GetBytes` while the reader is on
+that row. A locator is valid only until the reader moves on or the transaction ends.
+Lower the threshold to keep large values out of rows you do not read.
 
 ### Column Metadata and DataTable
 
@@ -185,8 +299,10 @@ also asks for the super extended data formats and declares BOOLEAN support, as J
 `GetFieldType` describe each column. `GetSchemaTable()` returns the standard schema table:
 column name, ordinal, size (characters for strings, bytes for binary), precision and scale
 for decimal types, .NET type, nullability, and the Db2 type name and CCSID. That makes
-`DataTable.Load(reader)` and `GetColumnSchema()` work. The server does not report base
-tables or keys for a query, so those columns are empty.
+`DataTable.Load(reader)` and `GetColumnSchema()` work. For a column taken straight from a
+table it also gives the base schema, table and column names, `IsKey` (part of a primary
+key or unique constraint), `IsUnique` (a unique key on its own), `IsAutoIncrement` (an
+identity column) and `IsAliased`; expressions have `IsExpression` set and no base names.
 
 ```csharp
 var table = new DataTable();
@@ -250,7 +366,7 @@ When an explicit transaction is started via `BeginTransaction()`, auto-commit is
 ## IBM i Data Queues
 
 Besides SQL, SharpSeries speaks the native IBM i **Data Queue Host Server** protocol
-(QZHQSSRV, service `as-dtaq`, typically port 8474). Data queues (`*DTAQ` objects) are the
+(QZHQSSRV, service `as-dtaq`, typically port 8472). Data queues (`*DTAQ` objects) are the
 fastest way to pass data between jobs asynchronously, and the API lives in the
 `SharpSeries.DataQueues` namespace.
 
@@ -380,11 +496,45 @@ Because the IBM i stores text data natively in EBCDIC, all string conversions ov
 
 ### SQL Packages
 
-The driver does not use SQL packages (`*SQLPKG`): statements are prepared dynamically
-each time, and no request names a package. Earlier versions named `QGPL/QZDAPKG` on every
-statement; on systems where that package existed, created by `CRTSQLPKG` rather than by
-the host server, some queries failed to open with SQL0827. Extended dynamic support
-(package caching, as JTOpen's `extended dynamic` property offers) is not implemented.
+By default the driver does not use SQL packages (`*SQLPKG`): statements are prepared
+dynamically each time. Versions before 0.1.5 named `QGPL/QZDAPKG` on every statement.
+The server can use a package only if it was created through its API (QSQPRCED). Where
+`QGPL/QZDAPKG` was created by `CRTSQLPKG` or a `CRTSQLxxx` command, statements failed
+with SQL0827.
+
+With `Extended Dynamic=true`, the driver creates (or reuses) the package named by
+`Package` in `Package Library` through the host server, as JTOpen does, and prepares
+qualifying statements into it (see `Package Criteria`), so the server can reuse their
+access plans across connections and jobs:
+
+```text
+Server=myibmi;User ID=ME;Password=...;Extended Dynamic=true;Package=MYAPP;Package Library=MYLIB
+```
+
+The package name gets four suffix characters for the connection's naming and date and
+time settings, so connections with different settings never share a package. If the
+package cannot be created or used (no authority, or a package made for a different
+default schema), a warning is logged and the connection works without it.
+
+### TLS
+
+`Encrypt=true` encrypts the connection with TLS on the host servers' secure ports, found
+through the Server Mapper (`as-database-s`, `as-dtaq-s`), or 9471 and 9472 if it does not
+answer. The server must have a certificate assigned to the host server applications in
+Digital Certificate Manager. Without one, it closes the connection during the TLS
+handshake, which shows as "Received an unexpected EOF" or a similar error. The server
+certificate is checked against the `Server` name and the machine's trusted roots;
+`TrustServerCertificate=true` skips that check for test systems.
+
+### Read-only connections
+
+On a read-only connection (`Read Only=true`, or `SetReadOnly(true)`) each query runs
+under commitment control (\*CS) and is rolled back when its reader closes, so a function
+the query calls cannot keep a change: an insert into a journaled table is undone, and
+one into a table that is not journaled fails with SQL7008. An SQL function runs at the
+commitment control level it was created with (`SET OPTION COMMIT`), so one created with
+`COMMIT = *NONE` (as from a connection without commitment control) writes regardless,
+and so do external programs using native I/O. Restrict those with object authority.
 
 ### Logging
 

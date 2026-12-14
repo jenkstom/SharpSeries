@@ -3,6 +3,7 @@ using System.Data.Common;
 using SharpSeries.HostServer;
 using SharpSeries.Encoding;
 using SharpSeries.Types;
+using System.Collections.Generic;
 
 namespace SharpSeries.Data;
 
@@ -36,12 +37,40 @@ public class Db2DataReader : DbDataReader
     /// </param>
     /// <param name="cursorName">The name of the cursor on the server. Defaults to <see cref="QueryResult.CursorName"/>.</param>
     public Db2DataReader(QueryResult result, HostServerConnectionManager? manager = null, string? cursorName = null)
+        : this(result, manager, cursorName, runner: null)
     {
+    }
+
+    private readonly Func<Func<HostServerConnectionManager, CancellationToken, Task<object>>, CancellationToken, Task<object>>? _runner;
+
+    internal Db2DataReader(QueryResult result, HostServerConnectionManager? manager, string? cursorName,
+        Func<Func<HostServerConnectionManager, CancellationToken, Task<object>>, CancellationToken, Task<object>>? runner,
+        bool rollbackOnClose = false)
+    {
+        _rollbackOnClose = rollbackOnClose;
         _result = result ?? new QueryResult();
         _manager = manager;
         _cursorName = cursorName ?? _result.CursorName;
         _leaseGeneration = manager?.LeaseGeneration ?? 0;
+        _runner = runner;
     }
+
+    // One server call: through the command's timeout and cancel handling when there is one.
+    private async Task<T> CallAsync<T>(Func<HostServerConnectionManager, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+    {
+        if (_runner == null)
+            return await operation(_manager!, cancellationToken).ConfigureAwait(false);
+        return (T)await _runner(async (m, ct) => (object)(await operation(m, ct).ConfigureAwait(false))!, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Task<bool> FetchAsync(CancellationToken cancellationToken)
+        => CallAsync((m, ct) => m.FetchNextBlockAsync(_result, ct), cancellationToken);
+
+    // A read-only query: end its unit of work with a rollback, undoing anything a function changed.
+    private readonly bool _rollbackOnClose;
+
+    // LOB values read through locators for the current row, by ordinal.
+    private readonly Dictionary<int, object> _lobCache = new();
 
     // True while the connection that opened this reader still holds the session.
     private bool OwnsSession => _manager != null && _manager.LeaseGeneration == _leaseGeneration;
@@ -81,7 +110,7 @@ public class Db2DataReader : DbDataReader
             // Nothing read yet and nothing buffered: look ahead without consuming a row.
             while (CanFetch && !_result.IsLastBlock)
             {
-                if (_manager!.FetchNextBlockAsync(_result).GetAwaiter().GetResult())
+                if (FetchAsync(CancellationToken.None).GetAwaiter().GetResult())
                     break;
             }
             return (_hasRows = _result.Rows.Count > 0).Value;
@@ -133,7 +162,12 @@ public class Db2DataReader : DbDataReader
                     _manager.DeleteRpbAsync(_result.RpbId).GetAwaiter().GetResult();
 
                 if (!_manager.InTransaction)
-                    _manager.CommitAsync().GetAwaiter().GetResult();
+                {
+                    if (_rollbackOnClose)
+                        _manager.RollbackAsync().GetAwaiter().GetResult();
+                    else
+                        _manager.CommitAsync().GetAwaiter().GetResult();
+                }
             }
             catch (Exception ex)
             {
@@ -164,6 +198,7 @@ public class Db2DataReader : DbDataReader
         if (_manager != null && !OwnsSession)
             throw new InvalidOperationException("The connection this reader belongs to has been closed.");
 
+        _lobCache.Clear();
         if (_currentIndex + 1 < _result.Rows.Count)
         {
             _currentIndex++;
@@ -171,9 +206,10 @@ public class Db2DataReader : DbDataReader
         }
 
         // Buffered rows are used up: fetch until a block has rows or the server says it is done.
+        // Each fetch runs under the command's CommandTimeout, like the statement itself.
         while (CanFetch && !_result.IsLastBlock)
         {
-            if (await _manager!.FetchNextBlockAsync(_result, cancellationToken).ConfigureAwait(false))
+            if (await FetchAsync(cancellationToken).ConfigureAwait(false))
             {
                 _currentIndex = 0;
                 return true;
@@ -199,18 +235,67 @@ public class Db2DataReader : DbDataReader
     /// <returns>The value of the specified column as a .NET object.</returns>
     public override object GetValue(int ordinal)
     {
-        if (_currentIndex < 0 || _currentIndex >= _result.Rows.Count) 
-            throw new InvalidOperationException("No current row.");
+        if (IsNullCell(ordinal))
+            return DBNull.Value;
 
-        // Check if the database marked this specific field as NULL
+        var col = Column(ordinal);
+        if (_lobCache.TryGetValue(ordinal, out var cached))
+            return cached;
+
+        var cell = Cell(ordinal);
+        try
+        {
+            var value = ColumnDecoder.Decode(col, cell.Span, ReadLocator(ordinal, col));
+            if (ColumnDecoder.IsLob(col)) _lobCache[ordinal] = value;
+            return value;
+        }
+        catch (OverflowException ex) when (ColumnDecoder.IsDecimal(col))
+        {
+            throw new OverflowException(
+                $"Column {ordinal} ('{col.Name}', {ColumnDecoder.TypeName(col)}) holds {SafeExact(col, cell)}, which does not fit a .NET decimal. Read it with GetFieldValue<Db2Decimal>, GetFieldValue<BigInteger>, GetString or GetDouble.", ex);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or FormatException)
+        {
+            throw new InvalidDataException($"Column {ordinal} ('{col.Name}', {ColumnDecoder.TypeName(col)}) holds data that cannot be read: {ex.Message}", ex);
+        }
+    }
+
+    private static string SafeExact(ColumnDef col, ReadOnlyMemory<byte> cell)
+    {
+        try { return ColumnDecoder.DecodeExactDecimal(col, cell.Span).ToString(); }
+        catch (Exception) { return "a value"; }
+    }
+
+    private Func<int, byte[]>? ReadLocator(int ordinal, ColumnDef col)
+    {
+        if (_manager == null) return null;
+        bool graphic = (col.Type & ~1) == 968;
+        return locator =>
+        {
+            if (!OwnsSession) throw new InvalidOperationException("The connection this reader belongs to has been closed.");
+            // Column indexes in the Retrieve LOB Data request count from 1.
+            return CallAsync((m, ct) => m.RetrieveLobAsync(locator, ordinal + 1, graphic, ct), CancellationToken.None).GetAwaiter().GetResult();
+        };
+    }
+
+    private bool IsNullCell(int ordinal)
+    {
+        if (_currentIndex < 0 || _currentIndex >= _result.Rows.Count)
+            throw new InvalidOperationException("No current row.");
+        Column(ordinal);
         if (_currentIndex < _result.NullIndicators.Count)
         {
             var indicators = _result.NullIndicators[_currentIndex];
             // An indicator < 0 means the field value is DB NULL
             if (ordinal < indicators.Length && indicators[ordinal] < 0)
-                return DBNull.Value;
+                return true;
         }
+        return false;
+    }
 
+    // The raw bytes of a cell in the current row.
+    private ReadOnlyMemory<byte> Cell(int ordinal)
+    {
         var rowData = _result.Rows[_currentIndex];
         var col = _result.Columns[ordinal];
 
@@ -221,15 +306,45 @@ public class Db2DataReader : DbDataReader
 
         if (offset + col.Length > rowData.Length)
             throw new InvalidDataException($"Row data is {rowData.Length} bytes, too short for column {ordinal} ('{col.Name}').");
+        return rowData.AsMemory(offset, col.Length);
+    }
 
-        try
+    /// <summary>
+    /// Reads a DECIMAL, NUMERIC or DECFLOAT value exactly, however many digits it has
+    /// (up to 63), including DECFLOAT's NaN and infinities.
+    /// </summary>
+    public Db2Decimal GetDb2Decimal(int ordinal)
+    {
+        if (IsNullCell(ordinal)) throw new InvalidCastException($"Column {ordinal} is null.");
+        var col = Column(ordinal);
+        if (!ColumnDecoder.IsDecimal(col))
+            return Convert.ToDecimal(GetValue(ordinal), System.Globalization.CultureInfo.InvariantCulture);
+        return ColumnDecoder.DecodeExactDecimal(col, Cell(ordinal).Span);
+    }
+
+    /// <summary>
+    /// Reads a column as <typeparamref name="T"/>. Besides the column's own type, DECIMAL,
+    /// NUMERIC and DECFLOAT columns can be read as <see cref="Db2Decimal"/>,
+    /// <see cref="System.Numerics.BigInteger"/> (whole numbers), <see cref="string"/> and
+    /// <see cref="double"/>, whatever their size.
+    /// </summary>
+    public override T GetFieldValue<T>(int ordinal)
+    {
+        var col = Column(ordinal);
+        if (ColumnDecoder.IsDecimal(col) && (typeof(T) == typeof(Db2Decimal) || typeof(T) == typeof(System.Numerics.BigInteger)
+            || typeof(T) == typeof(string) || typeof(T) == typeof(double)))
         {
-            return ColumnDecoder.Decode(col, rowData.AsSpan(offset, col.Length));
+            if (IsNullCell(ordinal)) throw new InvalidCastException($"Column {ordinal} is null.");
+            var exact = ColumnDecoder.DecodeExactDecimal(col, Cell(ordinal).Span);
+            object value = typeof(T) == typeof(Db2Decimal) ? exact
+                : typeof(T) == typeof(System.Numerics.BigInteger) ? exact.ToBigInteger()
+                : typeof(T) == typeof(string) ? exact.ToString()
+                : exact.ToDouble();
+            return (T)value;
         }
-        catch (Exception ex) when (ex is InvalidDataException or FormatException)
-        {
-            throw new InvalidDataException($"Column {ordinal} ('{col.Name}', {ColumnDecoder.TypeName(col)}) holds data that cannot be read: {ex.Message}", ex);
-        }
+        if (typeof(T) == typeof(Db2Decimal))
+            return (T)(object)GetDb2Decimal(ordinal);
+        return base.GetFieldValue<T>(ordinal);
     }
 
     /// <summary>
@@ -274,8 +389,11 @@ public class Db2DataReader : DbDataReader
     /// <summary>
     /// Describes the result's columns in the standard schema table layout, so that
     /// <see cref="System.Data.DataTable.Load(System.Data.IDataReader)"/> and
-    /// <see cref="DbDataReader.GetColumnSchema"/> work. Base table and key information is
-    /// not reported by the server for a query, so those columns are left empty.
+    /// <see cref="DbDataReader.GetColumnSchema"/> work. Base schema, table and column, and
+    /// key and identity information, come from the server's extended column descriptors:
+    /// they are filled for columns taken straight from a table, and empty for expressions.
+    /// IsKey marks columns of a unique index (a primary key or unique constraint) on the
+    /// base table; IsUnique marks a column that is on its own a unique key.
     /// </summary>
     public override System.Data.DataTable GetSchemaTable()
     {
@@ -298,6 +416,9 @@ public class Db2DataReader : DbDataReader
         columns.Add(SchemaTableColumn.BaseTableName, typeof(string));
         columns.Add(SchemaTableColumn.BaseColumnName, typeof(string));
         columns.Add(SchemaTableOptionalColumn.IsReadOnly, typeof(bool));
+        columns.Add(SchemaTableOptionalColumn.IsAutoIncrement, typeof(bool));
+        columns.Add("ColumnLabel", typeof(string));
+        columns.Add("IsUpdatable", typeof(bool));
         columns.Add(SchemaTableOptionalColumn.ProviderSpecificDataType, typeof(Type));
         columns.Add("DataTypeName", typeof(string));
         columns.Add("Ccsid", typeof(int));
@@ -320,16 +441,21 @@ public class Db2DataReader : DbDataReader
             row[SchemaTableColumn.NumericScale] = numeric ? (short)col.Scale : DBNull.Value;
             row[SchemaTableColumn.DataType] = fieldType;
             row[SchemaTableColumn.ProviderType] = baseType;
-            row[SchemaTableColumn.IsLong] = baseType is 456 or 472 or 404 or 408 or 412;
+            row[SchemaTableColumn.IsLong] = baseType is 456 or 472 || ColumnDecoder.IsLob(col);
             row[SchemaTableColumn.AllowDBNull] = ColumnDecoder.IsNullable(col);
-            row[SchemaTableColumn.IsUnique] = false;
-            row[SchemaTableColumn.IsKey] = false;
-            row[SchemaTableColumn.IsAliased] = DBNull.Value;
-            row[SchemaTableColumn.IsExpression] = DBNull.Value;
-            row[SchemaTableColumn.BaseSchemaName] = DBNull.Value;
-            row[SchemaTableColumn.BaseTableName] = DBNull.Value;
-            row[SchemaTableColumn.BaseColumnName] = col.Name;
+            var flags = col.Flags;
+            bool described = flags != null || col.BaseTableName != null;
+            row[SchemaTableColumn.IsUnique] = flags is { } f1 && f1.HasFlag(ExtendedColumnFlags.LoneUniqueIndex);
+            row[SchemaTableColumn.IsKey] = flags is { } f2 && (f2.HasFlag(ExtendedColumnFlags.PartOfUniqueIndex) || f2.HasFlag(ExtendedColumnFlags.LoneUniqueIndex));
+            row[SchemaTableColumn.IsAliased] = col.BaseColumnName is { } bc ? !string.Equals(bc, col.Name, StringComparison.Ordinal) : DBNull.Value;
+            row[SchemaTableColumn.IsExpression] = described ? col.BaseColumnName == null : DBNull.Value;
+            row[SchemaTableColumn.BaseSchemaName] = (object?)col.BaseSchemaName ?? DBNull.Value;
+            row[SchemaTableColumn.BaseTableName] = (object?)col.BaseTableName ?? DBNull.Value;
+            row[SchemaTableColumn.BaseColumnName] = col.BaseColumnName ?? col.Name;
             row[SchemaTableOptionalColumn.IsReadOnly] = false; // so DataTable.Load leaves loaded columns editable
+            row[SchemaTableOptionalColumn.IsAutoIncrement] = flags is { } f3 && f3.HasFlag(ExtendedColumnFlags.Identity);
+            row["ColumnLabel"] = (object?)col.Label ?? DBNull.Value;
+            row["IsUpdatable"] = col.Updatable is bool u ? u : DBNull.Value;
             row[SchemaTableOptionalColumn.ProviderSpecificDataType] = fieldType;
             row["DataTypeName"] = typeName;
             row["Ccsid"] = col.Ccsid;
@@ -347,6 +473,8 @@ public class Db2DataReader : DbDataReader
     
     public override string GetString(int ordinal)
     {
+        if (ColumnDecoder.IsDecimal(Column(ordinal)) && !IsNullCell(ordinal))
+            return GetFieldValue<string>(ordinal);
         var val = GetValue(ordinal);
         return val switch
         {
@@ -427,6 +555,8 @@ public class Db2DataReader : DbDataReader
 
     public override double GetDouble(int ordinal)
     {
+        if (ColumnDecoder.IsDecimal(Column(ordinal)) && !IsNullCell(ordinal))
+            return GetFieldValue<double>(ordinal);
         var val = GetValue(ordinal);
         if (val == DBNull.Value) throw new InvalidCastException("Column is null");
         return Convert.ToDouble(val);
