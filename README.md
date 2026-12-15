@@ -23,7 +23,7 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **Connection pooling** — built-in connection pool for high-throughput workloads; sessions whose state a statement changed are not reused
 - **Extended dynamic** — optional SQL package support, as in JTOpen
 - **Transaction support** — explicit commit/rollback; outside a transaction each statement takes effect at once (`*NONE`), without disturbing open readers
-- **EBCDIC/CCSID support** — configurable character set conversion for international IBM i systems
+- **EBCDIC/CCSID support** — configurable character set conversion for international IBM i systems, including the mixed and double-byte Chinese, Japanese and Korean CCSIDs (930, 939, 1399, 935, 937, 933, ...)
 - **SQL & System naming** — supports both `SCHEMA.TABLE` and `LIBRARY/FILE` naming conventions
 - **Async & sync APIs** — full `async/await` support alongside synchronous methods
 

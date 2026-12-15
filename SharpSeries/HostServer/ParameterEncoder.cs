@@ -370,7 +370,7 @@ internal static class ParameterEncoder
     private static void FixedText(ColumnDef col, string text, byte[] destination)
     {
         int ccsid = TextCcsid(col);
-        byte[] bytes = CcsidConverter.GetBytes(ccsid, text);
+        byte[] bytes = EncodeToFit(ccsid, text, col.Length);
         Fit(bytes, destination, col.Length, ColumnDecoder.TypeName(col));
         byte[] blank = CcsidConverter.GetBytes(ccsid, IsGraphic(col.Type) ? "　" : " ");
         if (IsGraphic(col.Type) && ccsid is 1200 or 13488) blank = [0x00, 0x20];
@@ -380,11 +380,23 @@ internal static class ParameterEncoder
 
     private static void VaryingText(ColumnDef col, string text, byte[] destination)
     {
-        byte[] bytes = CcsidConverter.GetBytes(TextCcsid(col), text);
+        byte[] bytes = EncodeToFit(TextCcsid(col), text, col.Length - 2);
         if (bytes.Length > col.Length - 2)
             throw new OverflowException($"The value does not fit {ColumnDecoder.TypeName(col)}({ColumnDecoder.ColumnSize(col)}).");
         BinaryPrimitives.WriteUInt16BigEndian(destination, (ushort)(IsGraphic(col.Type) ? bytes.Length / 2 : bytes.Length));
         bytes.CopyTo(destination, 2);
+    }
+
+    // Encodes text for a column of maxBytes bytes. A value that is too long only because
+    // of trailing blanks loses them (as SQL assignment does); anything else is returned
+    // whole for the caller to reject. Mixed and double-byte CCSIDs are cut between
+    // characters, never inside a double-byte character or before the closing shift-in.
+    private static byte[] EncodeToFit(int ccsid, string text, int maxBytes)
+    {
+        byte[] bytes = CcsidConverter.GetBytes(ccsid, text);
+        if (bytes.Length <= maxBytes || maxBytes < 0) return bytes;
+        byte[] cut = CcsidConverter.GetBytes(ccsid, text, maxBytes, out int charsEncoded);
+        return text.Substring(charsEncoded).TrimEnd(' ', '\u3000').Length == 0 ? cut : bytes;
     }
 
     private static void Fit(byte[] bytes, byte[] destination, int length, string type)
