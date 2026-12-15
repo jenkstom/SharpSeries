@@ -398,6 +398,48 @@ Add("libraries", "sets the job's library list and default schema from Libraries"
         Equal(lib, UserLibs(c), "a missing library is skipped and the rest still replace the list");
 });
 
+Add("batch", "inserts many rows in one blocked execute through Db2Batch", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_B");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_B (ID INT NOT NULL, NAME VARCHAR(20), AMT DECIMAL(9,2))");
+    const int n = 2500;
+    var batch = (SharpSeries.Data.Db2Batch)c.CreateBatch();
+    for (int i = 0; i < n; i++)
+    {
+        var cmd = new SharpSeries.Data.Db2BatchCommand($"INSERT INTO {lib}.SSLT_B (ID, NAME, AMT) VALUES (@id, @name, @amt)");
+        cmd.Parameters.Add(new SharpSeries.Data.Db2Parameter { ParameterName = "@id", Value = i });
+        cmd.Parameters.Add(new SharpSeries.Data.Db2Parameter { ParameterName = "@name", Value = i % 7 == 0 ? DBNull.Value : new string('x', i % 20) });
+        cmd.Parameters.Add(new SharpSeries.Data.Db2Parameter { ParameterName = "@amt", Value = i % 3 == 0 ? (object)i : i / 4m });
+        batch.BatchCommands.Add(cmd);
+    }
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    int affected = batch.ExecuteNonQuery();
+    sw.Stop();
+    Equal(n, affected, "rows affected by the batch");
+    Equal(1, batch.BatchCommands[0].RecordsAffected, "per-command rows affected");
+    Equal(n, Convert.ToInt32(Scalar(c, $"SELECT COUNT(*) FROM {lib}.SSLT_B")), "rows in the table");
+    Equal(n / 7 + 1, Convert.ToInt32(Scalar(c, $"SELECT COUNT(*) FROM {lib}.SSLT_B WHERE NAME IS NULL")), "null rows");
+    Equal(499.75m, Convert.ToDecimal(Scalar(c, $"SELECT AMT FROM {lib}.SSLT_B WHERE ID = 1999")), "rescaled decimal");
+    Check(sw.ElapsedMilliseconds < 20000, $"{n} rows in {sw.ElapsedMilliseconds} ms");
+
+    TryExec(c, $"DROP TABLE {lib}.SSLT_B");
+});
+
+Add("named", "binds @name and :name markers by name, repeated and out of order", () =>
+{
+    using var c = Open();
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = "SELECT CAST(@b AS INT) * 10 + CAST(:a AS INT), CAST(@a AS INT), '@a' FROM SYSIBM.SYSDUMMY1";
+    var pb = cmd.CreateParameter(); pb.ParameterName = "@b"; pb.Value = 4; cmd.Parameters.Add(pb);
+    var pa = cmd.CreateParameter(); pa.ParameterName = "a"; pa.Value = 2; cmd.Parameters.Add(pa);
+    using var r = cmd.ExecuteReader();
+    Check(r.Read(), "a row");
+    Equal(42, r.GetInt32(0), "named markers bound by name");
+    Equal(2, r.GetInt32(1), "repeated name");
+    Equal("@a", r.GetString(2), "marker text inside a literal left alone");
+});
+
 Add("autocommit", "keeps each statement outside a transaction without a COMMIT", () =>
 {
     using var c = Open();

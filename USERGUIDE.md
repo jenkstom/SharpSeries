@@ -146,6 +146,18 @@ columns accept), `Guid` as text. A null value (`null` or `DBNull.Value`) takes i
 from `DbType`. The number of markers must match the number of parameters; markers inside
 literals, delimited identifiers and comments do not count.
 
+Parameters can also be named. Write `@name` or `:name` in the SQL and give each parameter
+that name, with or without the prefix; the order of the parameters no longer matters and a
+name may appear more than once. A marker is only treated as named when a parameter of that
+name exists, so `@` and `:` elsewhere (in literals, comments, labels such as `L1:`) are left
+alone. One statement uses either named markers or `?` markers, not both.
+
+```csharp
+command.CommandText = "SELECT NAME FROM MYLIB.CUSTOMERS WHERE STATUS = @status AND (ID = @id OR PARENT = @id)";
+command.Parameters.Add(new Db2Parameter("@id", 123));
+command.Parameters.Add(new Db2Parameter("@status", "ACTIVE"));
+```
+
 A string stored in an EBCDIC column goes through the server's conversion from UTF-16 to
 the column's CCSID. Characters the CCSID cannot hold are replaced, or mapped to a
 look-alike (CCSID 37 stores a full-width apostrophe as `'`).
@@ -265,6 +277,36 @@ connection was closed and opened again in between, the command prepares the stat
 again on its next run. While a reader of the command's own query is still open, running
 the command again works too: that run is prepared on its own, as an unprepared one. Keep the
 parameters' types the same between runs: the server prepared the statement for them.
+
+### Batches
+
+`Db2Batch` (the ADO.NET `DbBatch`, from `connection.CreateBatch()`) runs several commands in
+order. Consecutive commands with the same `INSERT ... VALUES (?, ...)` text, whose values
+are all parameter markers, are sent together as one blocked insert: all their rows go in
+one request (up to 32,000 rows, or about 8 MB, per request), as JTOpen's `executeBatch`
+does. Loading thousands of rows then costs a few round trips instead of one per row.
+
+```csharp
+using var batch = connection.CreateBatch();
+foreach (var item in items)
+{
+    var insert = new Db2BatchCommand("INSERT INTO MYLIB.ITEMS (ID, NAME) VALUES (@id, @name)");
+    insert.Parameters.Add(new Db2Parameter("@id", item.Id));
+    insert.Parameters.Add(new Db2Parameter("@name", item.Name));
+    batch.BatchCommands.Add(insert);
+}
+int inserted = await batch.ExecuteNonQueryAsync();
+```
+
+- Other commands (UPDATE, DELETE, a different INSERT, a CALL) run one at a time, in order.
+- The server reports one row count for a blocked insert; each of its commands gets
+  `RecordsAffected` 1 when every row went in.
+- Rows whose values cannot share one format (a LOB value, or types the server cannot
+  convert to the column) are inserted one by one instead.
+- A failing command stops the batch. Commands before it stay done unless the batch runs in
+  a transaction (`batch.Transaction`) that is rolled back; under `*NONE` the rows a failing
+  blocked insert wrote before the bad row also stay.
+- Only the last command may return rows (`ExecuteReader`).
 
 ---
 

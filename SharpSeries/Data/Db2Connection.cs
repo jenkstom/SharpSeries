@@ -316,10 +316,16 @@ public class Db2Connection : DbConnection
             _activeTransaction = null;
     }
 
-    /// <summary>
-    /// Creates and returns a <see cref="DbCommand"/> object associated with the connection.
-    /// </summary>
-    /// <returns>A <see cref="Db2Command"/> object.</returns>
+    /// <summary>Batches are supported (<see cref="Db2Batch"/>).</summary>
+    public override bool CanCreateBatch => true;
+
+    /// <summary>Creates a <see cref="Db2Batch"/> on this connection.</summary>
+    protected override DbBatch CreateDbBatch() => new Db2Batch(this);
+
+    /// <summary>Creates a <see cref="Db2Batch"/> on this connection.</summary>
+    public new Db2Batch CreateBatch() => new Db2Batch(this);
+
+    /// <summary>Creates a <see cref="Db2Command"/> on this connection.</summary>
     protected override DbCommand CreateDbCommand()
     {
         return new Db2Command { Connection = this };

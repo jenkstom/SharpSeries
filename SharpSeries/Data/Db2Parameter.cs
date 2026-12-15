@@ -23,6 +23,16 @@ public sealed class Db2Parameter : DbParameter
     private byte _precision;
     private byte _scale;
 
+    /// <summary>Creates a parameter with no name and no value.</summary>
+    public Db2Parameter() { }
+
+    /// <summary>Creates a parameter with a name (for an <c>@name</c> or <c>:name</c> marker) and a value.</summary>
+    public Db2Parameter(string parameterName, object? value)
+    {
+        ParameterName = parameterName;
+        Value = value ?? DBNull.Value;
+    }
+
     /// <summary>
     /// Gets or sets the <see cref="DbType"/> of the parameter to help with type-formatting.
     /// The default is <see cref="DbType.String"/>.

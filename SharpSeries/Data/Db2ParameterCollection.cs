@@ -94,7 +94,7 @@ public sealed class Db2ParameterCollection : DbParameterCollection
 
     /// <summary>
     /// Returns the index of a parameter matching the specified name.
-    /// Note: Named parameters are poorly supported during final SQL generation; parameters are processed sequentially.
+    /// The comparison ignores case.
     /// </summary>
     public override int IndexOf(string parameterName)
     {

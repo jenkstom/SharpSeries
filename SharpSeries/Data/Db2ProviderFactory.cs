@@ -39,4 +39,13 @@ public sealed class Db2ProviderFactory : DbProviderFactory
     /// Returns a new instance of the provider's class that implements the <see cref="DbConnectionStringBuilder"/> class.
     /// </summary>
     public override DbConnectionStringBuilder CreateConnectionStringBuilder() => new Db2ConnectionStringBuilder();
+
+    /// <summary>Batches are supported (<see cref="Db2Batch"/>).</summary>
+    public override bool CanCreateBatch => true;
+
+    /// <summary>Returns a new <see cref="Db2Batch"/>.</summary>
+    public override DbBatch CreateBatch() => new Db2Batch();
+
+    /// <summary>Returns a new <see cref="Db2BatchCommand"/>.</summary>
+    public override DbBatchCommand CreateBatchCommand() => new Db2BatchCommand();
 }

@@ -24,6 +24,9 @@ internal sealed class ParameterSet
     public required List<ColumnDef> Formats { get; init; }
     public required byte[] Format { get; init; }
     public required byte[] Data { get; init; }
+
+    /// <summary>How many rows of values <see cref="Data"/> holds (more than one for a blocked insert).</summary>
+    public int RowCount { get; init; } = 1;
 }
 
 /// <summary>
@@ -78,6 +81,130 @@ internal static class ParameterEncoder
             }
         }
 
+        return Build([encoded]);
+    }
+
+    /// <summary>
+    /// Encodes several rows of input values for one execution of a statement over all of
+    /// them (a blocked insert): JTOpen sends every row in one 0x381F block, described by a
+    /// single format. Each column takes one format for all rows: varying-length text and
+    /// binary values are padded to the longest, decimals take the largest scale, and a
+    /// column whose values differ in type is encoded as the server described its marker.
+    /// Returns null when the rows cannot share a format (a LOB value, an output parameter,
+    /// or types the marker format cannot carry); the caller then runs them one at a time.
+    /// </summary>
+    public static ParameterSet? EncodeRows(IReadOnlyList<IReadOnlyList<DbParameter>> rows, IReadOnlyList<ColumnDef>? server)
+    {
+        if (rows.Count == 0) return null;
+        int columns = rows[0].Count;
+        var encoded = new List<Encoded[]>(rows.Count);
+        for (int r = 0; r < rows.Count; r++)
+        {
+            var row = rows[r];
+            if (row.Count != columns) return null;
+            var values = new Encoded[columns];
+            for (int c = 0; c < columns; c++)
+            {
+                var p = row[c];
+                if (p.Direction != ParameterDirection.Input) return null;
+                try { values[c] = EncodeInput(p); }
+                catch (Exception ex) when (ex is OverflowException or FormatException or InvalidCastException)
+                {
+                    throw new ArgumentException($"Parameter {Describe(p, c)} of row {r + 1} cannot be sent: {ex.Message}", p.ParameterName, ex);
+                }
+            }
+            encoded.Add(values);
+        }
+
+        for (int c = 0; c < columns; c++)
+        {
+            if (!UnifyColumn(encoded, rows, c, server != null && c < server.Count ? server[c] : null))
+                return null;
+        }
+        return Build(encoded.Select(e => (IReadOnlyList<Encoded>)e).ToList());
+    }
+
+    // Gives column c one format in every row, rewriting the rows' values to fit it.
+    private static bool UnifyColumn(List<Encoded[]> rows, IReadOnlyList<IReadOnlyList<DbParameter>> parameters, int c, ColumnDef? marker)
+    {
+        var values = rows.Select(r => r[c]).Where(e => !e.IsNull).ToList();
+        ColumnDef format;
+        if (values.Count == 0)
+        {
+            format = rows[0][c].Format;
+        }
+        else if (values.Any(v => v.Format.Type is 404 or 412))
+        {
+            return false; // LOB values: the server keeps room for one row's locators only
+        }
+        else if (values.All(v => v.Format.Type == values[0].Format.Type && v.Format.Ccsid == values[0].Format.Ccsid))
+        {
+            var first = values[0].Format;
+            switch (first.Type)
+            {
+                case 464: case 908:
+                    format = new ColumnDef { Type = first.Type, Ccsid = first.Ccsid, Length = values.Max(v => v.Format.Length) };
+                    for (int r = 0; r < rows.Count; r++)
+                        if (!rows[r][c].IsNull) rows[r][c] = rows[r][c] with { Format = format, Bytes = Pad(rows[r][c].Bytes, format.Length) };
+                    break;
+                case 484:
+                {
+                    int scale = values.Max(v => v.Format.Scale);
+                    format = new ColumnDef { Type = 484, Precision = 31, Scale = scale, Length = 16 };
+                    for (int r = 0; r < rows.Count; r++)
+                    {
+                        if (rows[r][c].IsNull || rows[r][c].Format.Scale == scale) continue;
+                        try { rows[r][c] = Packed(ToDb2Decimal(parameters[r][c].Value!), 31, scale); }
+                        catch (OverflowException) { return UseMarker(rows, parameters, c, marker); }
+                    }
+                    break;
+                }
+                default:
+                    if (values.Any(v => v.Format.Length != first.Length || v.Format.Scale != first.Scale || v.Format.Precision != first.Precision))
+                        return UseMarker(rows, parameters, c, marker);
+                    format = first;
+                    break;
+            }
+        }
+        else
+        {
+            return UseMarker(rows, parameters, c, marker);
+        }
+
+        for (int r = 0; r < rows.Count; r++)
+            if (rows[r][c].IsNull) rows[r][c] = new Encoded(format, new byte[format.Length], true);
+        return true;
+    }
+
+    // Encodes every value of column c as the server described the marker.
+    private static bool UseMarker(List<Encoded[]> rows, IReadOnlyList<IReadOnlyList<DbParameter>> parameters, int c, ColumnDef? marker)
+    {
+        if (marker == null) return false;
+        try
+        {
+            for (int r = 0; r < rows.Count; r++)
+                rows[r][c] = EncodeAsMarker(parameters[r][c], marker);
+            return true;
+        }
+        catch (Exception ex) when (ex is NotSupportedException or OverflowException or FormatException or InvalidCastException)
+        {
+            return false;
+        }
+    }
+
+    private static byte[] Pad(byte[] bytes, int length)
+    {
+        if (bytes.Length == length) return bytes;
+        byte[] padded = new byte[length];
+        bytes.CopyTo(padded, 0);
+        return padded;
+    }
+
+    // The format (0x381E) and data (0x381F) of rows that share one format: all indicators
+    // (row by row) first, then the rows' values, as JTOpen's DBExtendedData lays them out.
+    private static ParameterSet Build(IReadOnlyList<IReadOnlyList<Encoded>> rows)
+    {
+        var encoded = rows[0];
         int rowSize = encoded.Sum(e => e.Format.Length);
         byte[] format = new byte[FormatHeader + encoded.Count * FormatField];
         BinaryPrimitives.WriteInt32BigEndian(format.AsSpan(0, 4), 1);                 // consistency token
@@ -96,22 +223,25 @@ internal static class ParameterEncoder
             // Name length, name CCSID and name stay zero, as JTOpen sends them.
         }
 
-        byte[] data = new byte[DataHeader + encoded.Count * 2 + rowSize];
+        byte[] data = new byte[DataHeader + rows.Count * (encoded.Count * 2 + rowSize)];
         BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(0, 4), 1);                   // consistency token
-        BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(4, 4), 1);                   // one row
+        BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(4, 4), rows.Count);          // row count
         BinaryPrimitives.WriteInt16BigEndian(data.AsSpan(8, 2), (short)encoded.Count);
         BinaryPrimitives.WriteInt16BigEndian(data.AsSpan(10, 2), 2);                  // indicator size
         BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(16, 4), rowSize);
-        int indicator = DataHeader, value = DataHeader + encoded.Count * 2;
-        foreach (var e in encoded)
+        int indicator = DataHeader, value = DataHeader + rows.Count * encoded.Count * 2;
+        foreach (var row in rows)
         {
-            BinaryPrimitives.WriteInt16BigEndian(data.AsSpan(indicator, 2), (short)(e.IsNull ? -1 : 0));
-            e.Bytes.CopyTo(data.AsSpan(value, e.Format.Length));
-            indicator += 2;
-            value += e.Format.Length;
+            foreach (var e in row)
+            {
+                BinaryPrimitives.WriteInt16BigEndian(data.AsSpan(indicator, 2), (short)(e.IsNull ? -1 : 0));
+                e.Bytes.CopyTo(data.AsSpan(value, e.Format.Length));
+                indicator += 2;
+                value += e.Format.Length;
+            }
         }
 
-        return new ParameterSet { Formats = encoded.Select(e => e.Format).ToList(), Format = format, Data = data };
+        return new ParameterSet { Formats = encoded.Select(e => e.Format).ToList(), Format = format, Data = data, RowCount = rows.Count };
     }
 
     private static string Describe(DbParameter p, int index)

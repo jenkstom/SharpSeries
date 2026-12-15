@@ -360,6 +360,19 @@ public class Db2Command : DbCommand
             rollbackOnClose: guard);
     }
 
+    /// <summary>
+    /// Runs this command's statement once over every row of <paramref name="rows"/> (each a
+    /// list of input parameters, one per marker) with blocked executes, under this
+    /// command's timeout and cancellation. Null when the rows cannot be blocked.
+    /// </summary>
+    internal Task<int?> ExecuteBlockedAsync(string sql, IReadOnlyList<IReadOnlyList<DbParameter>> rows, CancellationToken cancellationToken)
+    {
+        var db2conn = OpenConnection();
+        if (db2conn.IsReadOnly)
+            throw new InvalidOperationException("Connection is read-only. ExecuteNonQuery is not allowed.");
+        return RunAsync(db2conn, (manager, ct) => manager.ExecuteBlockedAsync(sql, rows, ct), cancellationToken);
+    }
+
     private Db2Connection OpenConnection()
         => _dbConnection is Db2Connection db2conn && db2conn.HostServerManager != null
             ? db2conn
@@ -436,7 +449,7 @@ public class Db2Command : DbCommand
     /// in order. A <see cref="ParameterDirection.ReturnValue"/> parameter has no marker;
     /// it receives a procedure's RETURN value.
     /// </summary>
-    private sealed record Statement(string Sql, IReadOnlyList<DbParameter> Bound, DbParameter? ReturnValue)
+    internal sealed record Statement(string Sql, IReadOnlyList<DbParameter> Bound, DbParameter? ReturnValue)
     {
         public void ApplyOutputs(SharpSeries.HostServer.StatementOutcome outcome)
         {
@@ -466,18 +479,22 @@ public class Db2Command : DbCommand
 
     /// <summary>
     /// Works out the statement to send. A <see cref="CommandType.StoredProcedure"/> becomes
-    /// <c>CALL name(?, ...)</c> with one marker per non-return-value parameter. The number
-    /// of <c>?</c> markers (outside literals, delimited identifiers and comments) must
-    /// match the number of parameters; parameter values are bound on the server.
+    /// <c>CALL name(?, ...)</c> with one marker per non-return-value parameter. Text may
+    /// name its parameters (<c>@id</c> or <c>:id</c>), which become <c>?</c> markers bound to
+    /// the parameters of those names (see <see cref="RewriteNamedMarkers"/>); otherwise the
+    /// number of <c>?</c> markers (outside literals, delimited identifiers and comments)
+    /// must match the number of parameters. Parameter values are bound on the server.
     /// </summary>
-    private Statement ResolveStatement()
+    private Statement ResolveStatement() => ResolveStatement(_commandText, _commandType, _parameters);
+
+    internal static Statement ResolveStatement(string commandText, CommandType commandType, DbParameterCollection parameters)
     {
-        string sql = _commandText;
-        var bound = new List<DbParameter>(_parameters.Count);
+        string sql = commandText;
+        var bound = new List<DbParameter>(parameters.Count);
         DbParameter? returnValue = null;
-        for (int i = 0; i < _parameters.Count; i++)
+        for (int i = 0; i < parameters.Count; i++)
         {
-            var parameter = _parameters[i];
+            var parameter = parameters[i];
             if (parameter.Direction == ParameterDirection.ReturnValue)
             {
                 if (returnValue != null)
@@ -490,14 +507,114 @@ public class Db2Command : DbCommand
             }
         }
 
-        if (_commandType == CommandType.StoredProcedure)
+        if (commandType == CommandType.StoredProcedure)
+        {
             sql = $"CALL {sql}({string.Join(", ", Enumerable.Repeat("?", bound.Count))})";
+        }
+        else if (bound.Count > 0)
+        {
+            var byName = new Dictionary<string, DbParameter>(StringComparer.OrdinalIgnoreCase);
+            foreach (var parameter in bound)
+            {
+                string name = BareName(parameter.ParameterName);
+                if (name.Length > 0) byName.TryAdd(name, parameter);
+            }
+            if (byName.Count > 0)
+            {
+                var (rewritten, names) = RewriteNamedMarkers(sql, byName.ContainsKey);
+                if (names.Count > 0)
+                {
+                    if (CountParameterMarkers(rewritten) != names.Count)
+                        throw new InvalidOperationException("The command text mixes named parameters (@name or :name) with positional ? markers; use one or the other.");
+                    return new Statement(rewritten, names.Select(n => byName[n]).ToList(), returnValue);
+                }
+            }
+        }
 
         int markers = CountParameterMarkers(sql);
         if (markers != bound.Count)
             throw new InvalidOperationException($"The command text has {markers} parameter marker(s) but {bound.Count} parameter(s) were supplied.");
 
         return new Statement(sql, bound, returnValue);
+    }
+
+    /// <summary>A parameter name without its <c>@</c>, <c>:</c> or <c>?</c> prefix.</summary>
+    internal static string BareName(string? name)
+        => string.IsNullOrEmpty(name) ? "" : name[0] is '@' or ':' or '?' ? name.Substring(1) : name;
+
+    /// <summary>
+    /// Replaces each named marker, <c>@name</c> or <c>:name</c>, whose name
+    /// <paramref name="isParameter"/> knows, with a <c>?</c> marker, outside string
+    /// literals, delimited identifiers and comments. Returns the new text and the names in
+    /// marker order; a name may appear more than once. Other <c>@</c> and <c>:</c> text
+    /// (a label such as <c>L1:</c>, or a name no parameter has) is left alone.
+    /// </summary>
+    internal static (string Sql, List<string> Names) RewriteNamedMarkers(string sql, Func<string, bool> isParameter)
+    {
+        var names = new List<string>();
+        var text = new System.Text.StringBuilder(sql.Length);
+        for (int i = 0; i < sql.Length;)
+        {
+            char c = sql[i];
+            int skip = SkipQuotedOrComment(sql, i);
+            if (skip > i)
+            {
+                text.Append(sql, i, skip - i);
+                i = skip;
+                continue;
+            }
+            if ((c == '@' || c == ':') && i + 1 < sql.Length && IsNameStart(sql[i + 1])
+                && (i == 0 || !IsNamePart(sql[i - 1]) && sql[i - 1] != ':'))
+            {
+                int end = i + 1;
+                while (end < sql.Length && IsNamePart(sql[end])) end++;
+                string name = sql.Substring(i + 1, end - i - 1);
+                if (isParameter(name))
+                {
+                    names.Add(name);
+                    text.Append('?');
+                    i = end;
+                    continue;
+                }
+            }
+            text.Append(c);
+            i++;
+        }
+        return (text.ToString(), names);
+
+        static bool IsNameStart(char ch) => char.IsLetter(ch) || ch == '_';
+        static bool IsNamePart(char ch) => char.IsLetterOrDigit(ch) || ch is '_' or '#' or '$' or '@';
+    }
+
+    // The index after the literal, delimited identifier or comment starting at i, or i.
+    private static int SkipQuotedOrComment(string sql, int i)
+    {
+        char c = sql[i];
+        if (c == '\'' || c == '"')
+        {
+            int close = i + 1;
+            while (close < sql.Length)
+            {
+                if (sql[close] == c)
+                {
+                    if (close + 1 < sql.Length && sql[close + 1] == c) { close += 2; continue; }
+                    return close + 1;
+                }
+                close++;
+            }
+            return sql.Length;
+        }
+        if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
+        {
+            int end = sql.IndexOfAny(new[] { '\r', '\n' }, i);
+            return end < 0 ? sql.Length : end;
+        }
+        if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
+        {
+            int end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+            return end < 0 ? sql.Length : end + 2;
+        }
+        return i;
     }
 
     /// <summary>

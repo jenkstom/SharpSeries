@@ -120,6 +120,8 @@ namespace SharpSeries.HostServer
             var request = new DbRequest(0x1805, ors, rpbId, parameters != null ? rpbId : 0)
                 .AddName(0x3806, statementName);
             if (parameters != null) request.Add(0x381F, parameters.Data);
+            // Several rows of values: the parameter marker block indicator, as JTOpen sends it.
+            if (parameters is { RowCount: > 1 }) request.AddInt16(0x3814, 0);
             return request;
         }
 

@@ -745,6 +745,79 @@ public class HostServerConnectionManager : HostServerSessionBase
         return (outcome, statement);
     }
 
+    /// <summary>Most rows sent in one blocked execute, as JTOpen's maximum blocked input rows.</summary>
+    internal const int MaxBlockedRows = 32000;
+
+    /// <summary>Most bytes of row data sent in one blocked execute; more rows go in another.</summary>
+    internal const int MaxBlockedBytes = 8 * 1024 * 1024;
+
+    /// <summary>
+    /// Runs one statement over many rows of input values with blocked executes: the
+    /// statement is prepared once, and each Execute carries up to
+    /// <see cref="MaxBlockedRows"/> rows. Returns the total rows affected, or null, having
+    /// sent nothing that changes data, when the rows cannot share one format (the caller
+    /// then runs them one at a time). Outside a transaction under commitment control the
+    /// whole batch is committed at the end, or rolled back when a block fails.
+    /// </summary>
+    internal async Task<int?> ExecuteBlockedAsync(string sql, IReadOnlyList<IReadOnlyList<System.Data.Common.DbParameter>> rows, CancellationToken cancellationToken)
+    {
+        Db2Logger.Trace($"[{nameof(HostServerConnectionManager)}] Executing {rows.Count} row(s) blocked: {DescribeSql(sql)}");
+        bool autoCommit = AutoCommit;
+        NoteSessionEffects(sql);
+        var statement = await CreateStatementAsync(sql, cancellationToken).ConfigureAwait(false);
+        int id = statement.RpbId;
+        int total = 0;
+        try
+        {
+            var formats = (await PrepareAsync(id, sql, statement.StatementName, statement.StatementType, describeParameters: true, cancellationToken).ConfigureAwait(false)).ParameterFormats;
+            int start = 0;
+            while (start < rows.Count)
+            {
+                // A block of rows: as many as fit the row and byte limits.
+                int count = Math.Min(MaxBlockedRows, rows.Count - start);
+                ParameterSet? bound;
+                while (true)
+                {
+                    bound = ParameterEncoder.EncodeRows(Slice(rows, start, count), formats);
+                    if (bound == null || bound.Data.Length <= MaxBlockedBytes || count == 1) break;
+                    count = Math.Max(1, count / 2);
+                }
+                if (bound == null)
+                {
+                    if (start > 0)
+                        throw new InvalidOperationException("The batch's later rows cannot be sent in the format of its first ones.");
+                    await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+                    return null;
+                }
+
+                await SendWithoutReplyAsync(QueryExecutor.ChangeDescriptorRequest(id, id, bound).ToArray(), cancellationToken).ConfigureAwait(false);
+                var reply = await ExchangeAsync(QueryExecutor.ExecuteRequest(id, statement.StatementName, bound).ToArray(), "SQL execute", cancellationToken).ConfigureAwait(false);
+                if (reply.IsError)
+                {
+                    var sqlcaError = reply.SqlCa;
+                    var ex = reply.ToException("SQL execute");
+                    Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Blocked execute failed after {total + Math.Max(sqlcaError?.RowCount ?? 0, 0)} row(s).");
+                    throw ex;
+                }
+                total += Math.Max(reply.SqlCa?.RowCount ?? QueryExecutor.ParseUpdateCount(reply.Bytes), 0);
+                start += count;
+            }
+        }
+        catch (Exception ex) when (ex is Db2Exception or ArgumentException or InvalidOperationException && !IsBroken)
+        {
+            await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+            if (autoCommit) await RollbackAsync(cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+
+        await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+        if (autoCommit) await CommitAsync(cancellationToken).ConfigureAwait(false);
+        return total;
+    }
+
+    private static IReadOnlyList<T> Slice<T>(IReadOnlyList<T> list, int start, int count)
+        => start == 0 && count == list.Count ? list : list.Skip(start).Take(count).ToList();
+
     /// <summary>The statement type (0x3812) JTOpen sends for a statement: CALL, SELECT or other.</summary>
     internal static short StatementTypeOf(string sql)
     {

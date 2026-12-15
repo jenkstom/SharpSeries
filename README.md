@@ -16,6 +16,8 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **IBM i data queues** — create, clear and delete `*DTAQ` objects; write, read (destructive), and peek entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
 - **Server-side parameter binding** — `?` markers bound on the server, with output, input/output and return-value parameters for stored procedures
 - **Stored procedure result sets** — every result set a procedure returns, read with `NextResult()`
+- **Named parameters** — `@name` / `:name` markers bound by name, as well as positional `?`
+- **Batches** — `DbBatch` support; runs of the same INSERT are sent as one blocked multi-row insert
 - **Prepared statements** — `Prepare()` keeps the statement on the server, so each later run is one round trip
 - **Detailed errors** — `Db2Exception` with SQLSTATE, SQLCODE, message ID and the server's message text
 - **All the data types** — including BLOB, CLOB, DBCLOB and XML (inline or through locators) and DECIMAL/DECFLOAT values beyond .NET `decimal` (`Db2Decimal`)
