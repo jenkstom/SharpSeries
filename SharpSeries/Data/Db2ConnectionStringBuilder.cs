@@ -324,6 +324,16 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
     }
 
     /// <summary>
+    /// Whether Open enlists the connection in the ambient TransactionScope, if there is one
+    /// (default true). Key: <c>Enlist</c>.
+    /// </summary>
+    public bool Enlist
+    {
+        get => !TryGetValue("Enlist", out var v) || !bool.TryParse(v?.ToString(), out var b) || b;
+        set => this["Enlist"] = value;
+    }
+
+    /// <summary>
     /// The most sessions open at once for this connection string, in use or idle
     /// (default 100). Open waits for a free one up to <see cref="ConnectionTimeout"/>.
     /// </summary>

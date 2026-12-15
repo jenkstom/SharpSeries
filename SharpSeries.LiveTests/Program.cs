@@ -415,6 +415,125 @@ Add("libraries", "sets the job's library list and default schema from Libraries"
         Equal(lib, UserLibs(c), "a missing library is skipped and the rest still replace the list");
 });
 
+Add("getschema", "GetSchema reads tables, columns, keys, indexes and procedures from the catalog", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP PROCEDURE {lib}.SSLT_SP");
+    TryExec(c, $"DROP TABLE {lib}.SSLT_SC");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_SC (ID INTEGER NOT NULL PRIMARY KEY, NAME VARCHAR(20), AMOUNT DECIMAL(9,2))");
+    Exec(c, $"CREATE INDEX {lib}.SSLT_SCI ON {lib}.SSLT_SC (NAME DESC)");
+    Exec(c, $"CREATE PROCEDURE {lib}.SSLT_SP (IN A INTEGER, OUT B VARCHAR(10), INOUT C DECIMAL(7,2)) LANGUAGE SQL BEGIN SET B = 'X'; END");
+    try
+    {
+        var collections = c.GetSchema();
+        Check(collections.Rows.Count >= 15, "MetaDataCollections lists the collections");
+        Equal(1, c.GetSchema("Schemas", new[] { lib }).Rows.Count, "Schemas row for the library");
+        var tables = c.GetSchema("Tables", new[] { lib, "SSLT_SC" });
+        Equal(1, tables.Rows.Count, "Tables rows");
+        Equal("TABLE", tables.Rows[0]["TABLE_TYPE"], "TABLE_TYPE");
+        var columns = c.GetSchema("Columns", new[] { lib, "SSLT_SC" });
+        Equal("ID,NAME,AMOUNT", string.Join(",", columns.Rows.Cast<DataRow>().Select(r => r["COLUMN_NAME"])), "Columns in order");
+        var pk = c.GetSchema("PrimaryKeys", new[] { lib, "SSLT_SC" });
+        Equal("ID", pk.Rows[0]["COLUMN_NAME"], "primary key column");
+        var ix = c.GetSchema("IndexColumns", new[] { lib, "SSLT_SC", "SSLT_SCI" });
+        Equal("NAME", ix.Rows[0]["COLUMN_NAME"], "index column");
+        Equal(1, c.GetSchema("Indexes", new[] { lib, "SSLT_SC", null }).Rows.Cast<DataRow>().Count(r => (string)r["INDEX_NAME"] == "SSLT_SCI"), "index listed");
+        Equal(1, c.GetSchema("Procedures", new[] { lib, "SSLT_SP" }).Rows.Count, "Procedures rows");
+        var parms = c.GetSchema("ProcedureParameters", new[] { lib, "SSLT_SP" });
+        Equal("IN,OUT,INOUT", string.Join(",", parms.Rows.Cast<DataRow>().Select(r => r["PARAMETER_MODE"])), "parameter modes");
+        c.GetSchema("Views", new[] { lib });
+        c.GetSchema("ForeignKeys", new[] { lib });
+        Check(c.GetSchema("DataTypes").Rows.Count > 10, "DataTypes");
+
+        using var call = new Db2Command($"{lib}.SSLT_SP", c) { CommandType = CommandType.StoredProcedure };
+        Db2CommandBuilder.DeriveParameters(call);
+        Equal("A,B,C", string.Join(",", call.Parameters.Cast<Db2Parameter>().Select(p => p.ParameterName)), "derived names");
+        Equal(ParameterDirection.Output, call.Parameters[1].Direction, "derived direction");
+        Equal(DbType.Decimal, call.Parameters[2].DbType, "derived type");
+    }
+    finally
+    {
+        TryExec(c, $"DROP PROCEDURE {lib}.SSLT_SP");
+        TryExec(c, $"DROP TABLE {lib}.SSLT_SC");
+    }
+});
+
+Add("adapter", "Db2DataAdapter fills a DataTable and writes inserts, updates and deletes from Db2CommandBuilder", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_DA");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_DA (ID INTEGER NOT NULL PRIMARY KEY, NAME VARCHAR(20), AMOUNT DECIMAL(9,2))");
+    try
+    {
+        Exec(c, $"INSERT INTO {lib}.SSLT_DA VALUES (1, 'one', 1.50), (2, 'two', NULL), (3, 'three', 3.00)");
+        using var adapter = new Db2DataAdapter($"SELECT ID, NAME, AMOUNT FROM {lib}.SSLT_DA ORDER BY ID", c);
+        using var builder = new Db2CommandBuilder(adapter);
+        var table = new DataTable();
+        Equal(3, adapter.Fill(table), "rows filled");
+
+        table.Rows[0]["NAME"] = "uno";
+        table.Rows[1]["AMOUNT"] = 2.25m;
+        table.Rows[2].Delete();
+        table.Rows.Add(4, "four", DBNull.Value);
+        Equal(4, adapter.Update(table), "rows updated");
+
+        Equal("1:uno:1.50|2:two:2.25|4:four:", string.Join("|",
+            ReadRows(c, $"SELECT ID, NAME, AMOUNT FROM {lib}.SSLT_DA ORDER BY ID")), "table after update");
+    }
+    finally { TryExec(c, $"DROP TABLE {lib}.SSLT_DA"); }
+
+    static IEnumerable<string> ReadRows(DbConnection c, string sql)
+    {
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = sql;
+        using var r = cmd.ExecuteReader();
+        var rows = new List<string>();
+        while (r.Read())
+            rows.Add($"{r.GetInt32(0)}:{(r.IsDBNull(1) ? "" : r.GetString(1))}:{(r.IsDBNull(2) ? "" : r.GetDecimal(2).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))}");
+        return rows;
+    }
+});
+
+Add("scope", "TransactionScope commits or rolls back the work of the connections opened in it", () =>
+{
+    using var setup = Open("Pooling=false");
+    void Cl(string command) => Exec(setup, "CALL QSYS2.QCMDEXC(?)", command);
+    void TryCl(string command) { try { Cl(command); } catch (Db2Exception) { } }
+    void Cleanup()
+    {
+        TryExec(setup, $"DROP TABLE {lib}.SSLT_TS");
+        TryCl($"DLTJRN JRN({lib}/SSLTJRN)");
+        TryCl($"DLTJRNRCV JRNRCV({lib}/SSLTRCV*) DLTOPT(*IGNINQMSG)");
+    }
+    Cleanup();
+    try
+    {
+        Exec(setup, $"CREATE TABLE {lib}.SSLT_TS (N INTEGER)");
+        Cl($"CRTJRNRCV JRNRCV({lib}/SSLTRCV1)");
+        Cl($"CRTJRN JRN({lib}/SSLTJRN) JRNRCV({lib}/SSLTRCV1)");
+        Cl($"STRJRNPF FILE({lib}/SSLT_TS) JRN({lib}/SSLTJRN)");
+
+        using (var scope = new System.Transactions.TransactionScope())
+        {
+            using (var a = Open()) Exec(a, $"INSERT INTO {lib}.SSLT_TS VALUES (1)");
+            using (var b = Open()) Exec(b, $"INSERT INTO {lib}.SSLT_TS VALUES (2)"); // same session, same transaction
+            scope.Complete();
+        }
+        using (new System.Transactions.TransactionScope())
+        {
+            using var a = Open();
+            Exec(a, $"INSERT INTO {lib}.SSLT_TS VALUES (3)");
+        } // not completed: rolled back
+
+        Equal(3L, Convert.ToInt64(Scalar(setup, $"SELECT COALESCE(SUM(N), 0) FROM {lib}.SSLT_TS")), "only the completed scope's rows");
+    }
+    finally
+    {
+        TryCl($"ENDJRNPF FILE({lib}/SSLT_TS)");
+        Cleanup();
+    }
+});
+
 Add("batch", "inserts many rows in one blocked execute through Db2Batch", () =>
 {
     using var c = Open();

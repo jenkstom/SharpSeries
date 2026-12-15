@@ -61,6 +61,12 @@ public sealed class Db2Parameter : DbParameter
     /// </summary>
     public override int Size { get => _size; set => _size = value; }
 
+    /// <summary>The precision of a DECIMAL or NUMERIC parameter, as DeriveParameters reports it; informational.</summary>
+    public override byte Precision { get; set; }
+
+    /// <summary>The scale of a DECIMAL or NUMERIC parameter, as DeriveParameters reports it; informational.</summary>
+    public override byte Scale { get; set; }
+
     /// <summary>
     /// Gets or sets the name of the source column that is mapped to the <see cref="DataSet"/> and used for loading or returning the <see cref="Value"/>.
     /// </summary>

@@ -43,6 +43,18 @@ public sealed class Db2ProviderFactory : DbProviderFactory
     /// <summary>Batches are supported (<see cref="Db2Batch"/>).</summary>
     public override bool CanCreateBatch => true;
 
+    /// <summary>Data adapters are supported.</summary>
+    public override bool CanCreateDataAdapter => true;
+
+    /// <summary>Command builders are supported.</summary>
+    public override bool CanCreateCommandBuilder => true;
+
+    /// <summary>Creates a <see cref="Db2DataAdapter"/>.</summary>
+    public override DbDataAdapter CreateDataAdapter() => new Db2DataAdapter();
+
+    /// <summary>Creates a <see cref="Db2CommandBuilder"/>.</summary>
+    public override DbCommandBuilder CreateCommandBuilder() => new Db2CommandBuilder();
+
     /// <summary>Returns a new <see cref="Db2Batch"/>.</summary>
     public override DbBatch CreateBatch() => new Db2Batch();
 

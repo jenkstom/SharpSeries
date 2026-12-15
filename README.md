@@ -25,6 +25,8 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **TLS** — encrypted connections on the host servers' secure ports
 - **Connection pooling** — built-in connection pool for high-throughput workloads; sessions whose state a statement changed are not reused
 - **Extended dynamic** — optional SQL package support, as in JTOpen
+- **DataAdapter, CommandBuilder and GetSchema** — `Db2DataAdapter` with generated INSERT/UPDATE/DELETE, `DeriveParameters`, and schema collections from the QSYS2 catalog
+- **TransactionScope** — connections enlist in the ambient transaction (single-phase)
 - **Transaction support** — explicit commit/rollback; outside a transaction each statement takes effect at once (`*NONE`), without disturbing open readers
 - **EBCDIC/CCSID support** — configurable character set conversion for international IBM i systems
 - **SQL & System naming** — supports both `SCHEMA.TABLE` and `LIBRARY/FILE` naming conventions

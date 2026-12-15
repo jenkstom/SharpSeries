@@ -47,6 +47,7 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | **CCSID** | Character set for data queue entries and keys. SQL ignores it: each result column carries its own CCSID. | `37` (US English) |
 | **Read Only** | Set to `true` to open the connection in read-only mode. `ExecuteNonQuery` is refused, and `ExecuteReader` / `ExecuteScalar` accept only a single SELECT, VALUES or WITH query with no data-change table reference (`FINAL TABLE (INSERT ...)`). CALL is refused. Queries also run under commitment control and are rolled back when the reader closes, which catches most changes made by functions a query calls (see [Read-only connections](#read-only-connections)). | `false` |
 | **Pooling** | Reuse signed-on sessions. With `false`, every `Open` signs on and every `Close` signs off. | `true` |
+| **Enlist** | Open inside a `TransactionScope` joins its transaction. See [TransactionScope](#transactionscope). | `true` |
 | **Max Pool Size** | Most sessions open at once for this connection string, in use or idle. `Open` waits for one to come free. | `100` |
 | **Connection Timeout** | Seconds `Open` may take, covering both the wait for a pooled session and signing on. `0` waits indefinitely. Throws `TimeoutException`. | `30` |
 | **Encrypt** (or **SSL**, **Secure**) | Encrypt the connection with TLS, using the host servers' secure ports (`as-database-s`, normally 9471; `as-dtaq-s`, 9472). The server needs a certificate assigned to its host servers in Digital Certificate Manager. See [TLS](#tls). | `false` |
@@ -396,6 +397,56 @@ var table = new DataTable();
 table.Load(command.ExecuteReader());
 ```
 
+### DataAdapter and CommandBuilder
+
+`Db2DataAdapter` fills a `DataTable` or `DataSet` and writes its changes back. A
+`Db2CommandBuilder` writes the INSERT, UPDATE and DELETE for a single-table SELECT from the
+key and base-column information the server sends with the query, so the table needs a
+primary key or unique constraint. Identity and expression columns are left out of the
+statements it writes. `Db2ProviderFactory` creates both, for code written against
+`DbProviderFactory`.
+
+```csharp
+using var adapter = new Db2DataAdapter("SELECT ID, NAME, AMOUNT FROM MYLIB.ITEMS", connection);
+using var builder = new Db2CommandBuilder(adapter);
+var table = new DataTable();
+adapter.Fill(table);
+table.Rows[0]["NAME"] = "renamed";
+adapter.Update(table);
+```
+
+`Db2CommandBuilder.DeriveParameters(command)` fills a stored procedure command's parameters
+(name, direction, type, size, precision and scale) from the catalog, QSYS2.SYSPARMS. An
+unqualified procedure name is looked up in the default schema, or with system naming in
+the library list.
+
+### Schema Collections
+
+`connection.GetSchema(collection, restrictions)` returns catalog information as a
+`DataTable`. `GetSchema()` lists the collections. Restrictions are exact names, upper-case
+unless the object was created with a quoted name; `null` matches everything.
+
+| Collection | Restrictions | Source |
+|---|---|---|
+| Schemas | SCHEMA_NAME | QSYS2.SYSSCHEMAS |
+| Tables | TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE (TABLE, VIEW, ALIAS, MATERIALIZED QUERY TABLE, LOGICAL FILE) | QSYS2.SYSTABLES |
+| Columns | TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME | QSYS2.SYSCOLUMNS |
+| Views | TABLE_SCHEMA, TABLE_NAME | QSYS2.SYSVIEWS |
+| Procedures | ROUTINE_SCHEMA, ROUTINE_NAME | QSYS2.SYSPROCS |
+| ProcedureParameters | SPECIFIC_SCHEMA, SPECIFIC_NAME, PARAMETER_NAME | QSYS2.SYSPARMS |
+| Indexes, IndexColumns | TABLE_SCHEMA, TABLE_NAME, INDEX_NAME | QSYS2.SYSINDEXES, SYSKEYS |
+| PrimaryKeys | TABLE_SCHEMA, TABLE_NAME | QSYS2.SYSCST, SYSKEYCST |
+| ForeignKeys | TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME | QSYS2.SYSCST, SYSREFCST |
+
+The standard MetaDataCollections, DataSourceInformation, DataTypes, Restrictions and
+ReservedWords collections need no server and work on a closed connection.
+
+```csharp
+var columns = connection.GetSchema("Columns", new[] { "MYLIB", "ITEMS" });
+foreach (DataRow row in columns.Rows)
+    Console.WriteLine($"{row["COLUMN_NAME"]} {row["DATA_TYPE"]}({row["LENGTH"]})");
+```
+
 ---
 
 ## Transactions
@@ -433,6 +484,31 @@ catch (Exception ex)
 {
     transaction.Rollback();
     Console.WriteLine($"Transaction rolled back: {ex.Message}");
+}
+```
+
+### TransactionScope
+
+A connection opened inside a `System.Transactions.TransactionScope` joins its transaction
+(set `Enlist=false` to opt out, or call `EnlistTransaction` yourself). The work runs under
+commitment control at the scope's isolation level and is committed when the scope
+completes, or rolled back when it is disposed without `Complete()`. Closing the connection
+inside the scope keeps its session for the scope: opening another connection with the same
+connection string in the same scope picks that session up again, so both see one
+transaction. The transaction is single-phase only: it cannot be promoted to a distributed
+transaction, so a second connection with a different connection string, or another
+resource manager, in the same scope throws `TransactionPromotionException`. While enlisted,
+`BeginTransaction()` is refused.
+
+```csharp
+using (var scope = new TransactionScope())
+{
+    using (var connection = new Db2Connection(connectionString))
+    {
+        connection.Open();
+        // ... commands ...
+    }
+    scope.Complete();
 }
 ```
 

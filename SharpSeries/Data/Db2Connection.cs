@@ -135,7 +135,30 @@ public class Db2Connection : DbConnection
         HostServerManager = null;
         _activeTransaction = null;
 
-        bool reusable = _connectionStringBuilder.Pooling && !manager.IsBroken && !manager.SessionStateChanged;
+        // Enlisted in a TransactionScope that is still open: the session must outlive this
+        // connection until the transaction commits or rolls back, then goes back as usual.
+        var enlistment = _enlistment;
+        _enlistment = null;
+        if (enlistment is { Completed: false })
+        {
+            manager.EndLease(); // readers of this connection stop using the session
+            enlistment.ReleaseWhenDone(ConnectionString, (m, clean) => ReleaseSession(m, clean));
+            _state = ConnectionState.Closed;
+            OnStateChange(new StateChangeEventArgs(ConnectionState.Open, ConnectionState.Closed));
+            return;
+        }
+
+        ReleaseSession(manager, true);
+
+        // Update ADO.NET state and notify listeners
+        _state = ConnectionState.Closed;
+        OnStateChange(new StateChangeEventArgs(ConnectionState.Open, ConnectionState.Closed));
+    }
+
+    // Cleans a session and returns it to the pool, or disconnects it.
+    private void ReleaseSession(HostServerConnectionManager manager, bool clean)
+    {
+        bool reusable = clean && _connectionStringBuilder.Pooling && !manager.IsBroken && !manager.SessionStateChanged;
         if (reusable)
         {
             try
@@ -161,10 +184,6 @@ public class Db2Connection : DbConnection
             SharpSeries.Pool.ConnectionPool.ReturnConnection(ConnectionString, manager);
         else
             SharpSeries.Pool.ConnectionPool.DiscardConnection(ConnectionString, manager);
-
-        // Update ADO.NET state and notify listeners
-        _state = ConnectionState.Closed;
-        OnStateChange(new StateChangeEventArgs(ConnectionState.Open, ConnectionState.Closed));
     }
 
     /// <summary>
@@ -206,6 +225,18 @@ public class Db2Connection : DbConnection
         if (b.ConnectionTimeout > 0)
             timeout.CancelAfter(TimeSpan.FromSeconds(b.ConnectionTimeout));
 
+        // Reopened inside a TransactionScope that already has this connection string's
+        // session: carry on in that session, so the scope stays single-phase.
+        if (b.Enlist && System.Transactions.Transaction.Current is { } scope
+            && Db2Enlistment.TakeParked(scope, ConnectionString, this) is { } parked)
+        {
+            HostServerManager = parked.Manager;
+            _enlistment = parked;
+            _state = ConnectionState.Open;
+            OnStateChange(new StateChangeEventArgs(ConnectionState.Closed, ConnectionState.Open));
+            return;
+        }
+
         try
         {
             HostServerManager = b.Pooling
@@ -221,6 +252,50 @@ public class Db2Connection : DbConnection
         // Mark as open and notify listeners
         _state = ConnectionState.Open;
         OnStateChange(new StateChangeEventArgs(ConnectionState.Closed, ConnectionState.Open));
+
+        if (b.Enlist && System.Transactions.Transaction.Current is { } ambient)
+        {
+            try { EnlistTransaction(ambient); }
+            catch { Close(); throw; }
+        }
+    }
+
+    // The TransactionScope this connection's session is enlisted in, if any.
+    private Db2Enlistment? _enlistment;
+
+    /// <summary>
+    /// Enlists the connection in <paramref name="transaction"/> (a TransactionScope's
+    /// transaction): the work done on it commits or rolls back with the scope. Open does
+    /// this by itself when <see cref="Db2ConnectionStringBuilder.Enlist"/> is on (the
+    /// default) and a scope is active. Only single-phase: a second connection to another
+    /// resource manager in the same scope fails with a TransactionPromotionException.
+    /// The tables changed must be journaled, as for <see cref="DbConnection.BeginTransaction()"/>.
+    /// Pass null to do nothing.
+    /// </summary>
+    public override void EnlistTransaction(System.Transactions.Transaction? transaction)
+    {
+        if (transaction == null) return;
+        if (_state != ConnectionState.Open || HostServerManager == null)
+            throw new InvalidOperationException("Connection is not open.");
+        if (_enlistment != null)
+        {
+            if (_enlistment.Transaction.Equals(transaction)) return;
+            throw new InvalidOperationException("The connection is already enlisted in another transaction.");
+        }
+        if (_activeTransaction != null || HostServerManager.InTransaction)
+            throw new InvalidOperationException("The connection has a local transaction active; commit or roll it back before enlisting.");
+
+        var enlistment = new Db2Enlistment(this, HostServerManager, transaction);
+        if (!transaction.EnlistPromotableSinglePhase(enlistment))
+            throw new NotSupportedException(
+                "The transaction already has a distributed or promotable participant; SharpSeries supports only single-phase (local) transactions.");
+        _enlistment = enlistment;
+    }
+
+    internal void EnlistmentEnded(Db2Enlistment enlistment)
+    {
+        if (ReferenceEquals(_enlistment, enlistment))
+            _enlistment = null;
     }
 
     /// <summary>
@@ -304,6 +379,8 @@ public class Db2Connection : DbConnection
     {
         if (_state != ConnectionState.Open || HostServerManager == null)
             throw new InvalidOperationException("Connection is not open.");
+        if (_enlistment != null)
+            throw new InvalidOperationException("The connection is enlisted in a TransactionScope; it cannot start a local transaction.");
         if (_activeTransaction != null || HostServerManager.InTransaction)
             throw new InvalidOperationException("A transaction is already active on this connection.");
 
@@ -319,6 +396,22 @@ public class Db2Connection : DbConnection
         if (ReferenceEquals(_activeTransaction, transaction))
             _activeTransaction = null;
     }
+
+    /// <summary>Returns the MetaDataCollections collection: the collections GetSchema knows.</summary>
+    public override DataTable GetSchema() => SchemaCollections.Get(this, DbMetaDataCollectionNames.MetaDataCollections, null);
+
+    /// <summary>Returns the named schema collection; see <see cref="GetSchema(string, string?[])"/>.</summary>
+    public override DataTable GetSchema(string collectionName) => SchemaCollections.Get(this, collectionName, null);
+
+    /// <summary>
+    /// Returns a schema collection: MetaDataCollections, DataSourceInformation, DataTypes,
+    /// Restrictions and ReservedWords, and from the QSYS2 catalog Schemas, Tables (TABLE_SCHEMA,
+    /// TABLE_NAME, TABLE_TYPE), Columns, Views, Procedures, ProcedureParameters, Indexes,
+    /// IndexColumns, PrimaryKeys and ForeignKeys. Restrictions are exact names, upper-case
+    /// unless the object was created with a delimited name; null matches everything.
+    /// </summary>
+    public override DataTable GetSchema(string collectionName, string?[] restrictionValues)
+        => SchemaCollections.Get(this, collectionName, restrictionValues);
 
     /// <summary>Batches are supported (<see cref="Db2Batch"/>).</summary>
     public override bool CanCreateBatch => true;
