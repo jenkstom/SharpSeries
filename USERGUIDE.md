@@ -11,6 +11,7 @@ Welcome to the **SharpSeries** driver user guide. This library is a high-perform
 6. [Transactions](#transactions)
 7. [Auto-Commit Behavior](#auto-commit-behavior)
 8. [IBM i Data Queues](#ibm-i-data-queues)
+8. [IBM i Integrated File System (IFS)](#ibm-i-integrated-file-system-ifs)
 9. [iSeries Specifics](#iseries-specifics)
 10. [Samples](#samples)
 11. [License](#license)
@@ -499,6 +500,74 @@ Console.WriteLine($"{attrs.QueueType}, max entry {attrs.MaxEntryLength} bytes");
 - **Errors** — server rejections surface as `DataQueueException` with the raw
   `ReturnCode` and, when available, the CPF `MessageId` (e.g. `CPF9801` when the queue
   does not exist).
+
+## IBM i Integrated File System (IFS)
+
+`IfsConnection` and `IfsFileSystem` (namespace `SharpSeries.Ifs`) read and write stream
+files and directories in the IFS over the file host server (QPWFSERVSO, service
+`as-file`, port 8473; 9473 with `Encrypt=true`). The connection string keys are the same as
+for `Db2Connection`; sessions are pooled the same way.
+
+```csharp
+using SharpSeries.Ifs;
+
+await using var conn = new IfsConnection("Server=myibmi;User ID=me;Password=secret");
+await conn.OpenAsync();
+var fs = new IfsFileSystem(conn);
+
+await fs.CreateDirectoryAsync("/home/me/out");
+await fs.WriteAllTextAsync("/home/me/out/report.csv", "id,name\n1,Ann\n");   // tagged CCSID 1208
+string csv = await fs.ReadAllTextAsync("/home/me/out/report.csv");          // decoded with the file's tag
+await fs.WriteAllBytesAsync("/home/me/out/logo.png", pngBytes);               // tagged 65535 (binary)
+
+foreach (var e in await fs.ListDirectoryAsync("/home/me/out", "*.csv"))
+    Console.WriteLine($"{e.Name} {e.Length} {e.Modified:u} dir={e.IsDirectory}");
+
+var info = await fs.GetInfoAsync("/home/me/out/report.csv");  // Length, dates, Ccsid, Owner
+await fs.RenameAsync("/home/me/out/report.csv", "/home/me/out/old.csv", replace: true);
+await fs.DeleteFileAsync("/home/me/out/old.csv");
+await fs.DeleteDirectoryAsync("/home/me/out", recursive: true);
+```
+
+### Streams
+
+`OpenAsync(path, FileMode, FileAccess, FileShare, ccsid)` returns an `IfsFileStream`, a
+seekable `Stream` that reads and writes at its position. `OpenRead`, `OpenWrite`,
+`Create` and `Append` are shortcuts. `FileMode` maps to the server's open options
+(CreateNew = create or fail, Create = create or replace, Open = open or fail,
+OpenOrCreate, Truncate, Append = open or create and write at the end); `FileShare`
+says what other jobs may do with the file while it is open (None, Read, Write,
+ReadWrite). `Flush` forces written data to disk.
+
+```csharp
+await using (var s = await fs.CreateAsync("/home/me/big.bin"))
+    await source.CopyToAsync(s);
+await using (var s = await fs.OpenReadAsync("/home/me/big.bin"))
+{
+    s.Seek(1_000_000, SeekOrigin.Begin);
+    int n = await s.ReadAsync(buffer);
+}
+```
+
+### Behavior Notes
+
+- **CCSID tags** — a file gets its data CCSID when it is created (the `ccsid` argument;
+  1208 for `WriteAllText`, 65535 for the binary methods). An existing file keeps its tag
+  when it is overwritten. Data is never converted by the server; `ReadAllText` decodes
+  with the file's tag (UTF-8 if the file is tagged 65535) unless you pass a CCSID.
+- **Large files** — offsets and sizes are 8 bytes (datastream level 16, V6R1 and later).
+  Writes are split into blocks the server accepts.
+- **Listing** — big directories are read in pages of 128, each continuing after the last
+  entry of the previous one; `EnumerateDirectoryAsync` streams the entries. `.` and `..`
+  are left out. Patterns use `*` and `?`.
+- **One operation at a time** — like the other connections, an `IfsConnection` runs one
+  request at a time; open streams share its session. Closing the connection invalidates
+  its streams (the server closes their files); a session closed with files still open is
+  not pooled.
+- **Errors** — server rejections throw `IfsException` (an `IOException`) with the raw
+  `ReturnCode`, the `Path` and an `Error` value such as `FileNotFound`, `PathNotFound`,
+  `AlreadyExists`, `AccessDenied`, `DirectoryNotEmpty` or `SharingViolation`
+  (`IsNotFound`, `IsAccessDenied`, `IsInUse` group them).
 
 ---
 
