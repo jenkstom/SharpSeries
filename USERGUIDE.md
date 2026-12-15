@@ -727,9 +727,23 @@ Because the IBM i stores text data natively in EBCDIC, all string conversions ov
   (273 Germany, 277 Denmark/Norway, 278 Finland/Sweden, 280 Italy, 284 Spain, 285 UK,
   297 France, 500, 871, 1140–1149 and others), common ASCII/ISO code pages, UTF-8 (1208)
   and UTF-16 (1200, 13488). CCSID 65535 columns are returned as `byte[]`.
-- **Not supported**: the mixed and double-byte CJK CCSIDs (930, 935, 937, 939, 1390,
-  1399, ...), which have no .NET encoding. Such columns throw `NotSupportedException`;
-  CAST them in the query, e.g. `CAST(NAME AS VARGRAPHIC(50) CCSID 1200)`.
+- **Chinese, Japanese and Korean**: the mixed EBCDIC CCSIDs (single-byte text with
+  double-byte runs between shift-out 0x0E and shift-in 0x0F) 930, 939, 5026, 5035, 1390,
+  1399 (Japanese), 935, 1388 (Simplified Chinese), 937, 1371 (Traditional Chinese),
+  933, 1364 (Korean); the double-byte (GRAPHIC) CCSIDs 300, 4396, 16684 (Japanese),
+  837, 4933 (Simplified Chinese), 835, 4931 (Traditional Chinese), 834, 4930 (Korean)
+  and their aliases (8492, 9026, 9029, 13122); and the single-byte halves 1027, 5123,
+  291, 8482, 836, 13121, 13124. They use JTOpen's
+  conversion tables, so text converts exactly as in IBM's Java driver (1390 has no
+  JTOpen table and combines 930's single-byte and 1399's double-byte tables).
+  Characters a CCSID cannot hold become its substitution character (0x3F, or 0xFEFE in
+  double-byte data). The ASCII mixed CCSIDs 943, 1386 and 1363 use the nearest .NET code
+  page (932, 936, 949).
+- A **mixed CHAR(n)** holds n bytes, shift characters included, not n characters: `日本`
+  needs CHAR(6) (`0E 4562 4566 0F`). An `InputOutput` parameter value that is too long
+  loses trailing blanks, cut between characters; anything longer is rejected.
+- **Not supported**: other CCSIDs without a .NET code page throw `NotSupportedException`;
+  CAST such columns in the query, e.g. `CAST(NAME AS VARGRAPHIC(50) CCSID 1200)`.
 - **Data queues** use the connection string's `CCSID` (default 37) for entries and keys.
 
 ### SQL Packages

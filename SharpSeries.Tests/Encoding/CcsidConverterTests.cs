@@ -56,7 +56,7 @@ public class CcsidConverterTests
 
     [Theory]
     [InlineData(65535)] // binary data
-    [InlineData(937)]   // mixed Traditional Chinese: no .NET encoding
+    [InlineData(1385)]  // not supported (no JTOpen table or .NET code page)
     public void UnsupportedCcsidsThrowNotSupported(int ccsid)
     {
         Assert.Throws<NotSupportedException>(() => CcsidConverter.GetEncoding(ccsid));
