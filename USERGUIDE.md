@@ -11,9 +11,11 @@ Welcome to the **SharpSeries** driver user guide. This library is a high-perform
 6. [Transactions](#transactions)
 7. [Auto-Commit Behavior](#auto-commit-behavior)
 8. [IBM i Data Queues](#ibm-i-data-queues)
-9. [iSeries Specifics](#iseries-specifics)
-10. [Samples](#samples)
-11. [License](#license)
+9. [Spooled Files](#spooled-files)
+10. [Record-Level Access](#record-level-access)
+11. [iSeries Specifics](#iseries-specifics)
+12. [Samples](#samples)
+13. [License](#license)
 
 ---
 
@@ -499,6 +501,117 @@ Console.WriteLine($"{attrs.QueueType}, max entry {attrs.MaxEntryLength} bytes");
 - **Errors** — server rejections surface as `DataQueueException` with the raw
   `ReturnCode` and, when available, the CPF `MessageId` (e.g. `CPF9801` when the queue
   does not exist).
+
+---
+
+## Spooled Files
+
+`SpooledFileConnection` (namespace `SharpSeries.Printing`) works with spooled files over
+the network print host server (as-netprt, port 8474 or 9474 with TLS). It takes the same
+connection string as `Db2Connection` (Data Source, User ID, Password, Port, Pooling,
+Connection Timeout, TLS); sessions are pooled.
+
+```csharp
+using SharpSeries.Printing;
+
+using var spool = new SpooledFileConnection(connectionString);
+await spool.OpenAsync();
+
+var files = await spool.ListAsync(new SpooledFileFilter
+{
+    User = "*CURRENT",          // or a user profile, or *ALL
+    OutputQueue = "QPRINT",     // optional, with OutputQueueLibrary
+    FormType = "*STD",          // optional
+    UserData = "INVOICES"       // optional
+});
+
+foreach (var f in files)
+    Console.WriteLine($"{f.Name} #{f.Number} {f.JobNumber}/{f.JobUser}/{f.JobName} " +
+                      $"{f.Status} {f.Pages} page(s) {f.CreatedAt} {f.OutputQueueLibrary}/{f.OutputQueue}");
+
+var file = files[0];
+await using (Stream data = await spool.OpenReadAsync(file))   // the raw spooled data
+    await data.CopyToAsync(File.Create("report.scs"));
+
+byte[] bytes = await spool.ReadAllBytesAsync(file);
+List<string> lines = SpooledFiles.ScsToLines(bytes, spool.ServerCcsid);  // *SCS to text
+List<List<string>> pages = SpooledFiles.ScsToPages(bytes, spool.ServerCcsid);
+
+await spool.HoldAsync(file);
+await spool.ReleaseAsync(file);
+await spool.DeleteAsync(file);
+```
+
+- The data is returned as the server holds it (*SCS, *AFPDS, *USERASCII, ...); the
+  `ScsToLines`/`ScsToPages` helpers understand *SCS only: they follow new lines, form
+  feeds and absolute/relative moves and drop the other controls.
+- Server rejections surface as `SpooledFileException` with the return code and, when
+  available, the CPF `MessageId`.
+
+---
+
+## Record-Level Access
+
+`RecordFile` (namespace `SharpSeries.RecordAccess`) opens a member of a physical or
+logical file over DDM (the DDM/DRDA server, port 446, or 448 with TLS) and reads and
+changes records without SQL, as JTOpen's `AS400File` does. It takes the same connection
+string as `Db2Connection`; the `Port` key there is the database port, so set
+`RecordFile.Port` to use a DDM port other than the default.
+
+```csharp
+using SharpSeries.RecordAccess;
+
+await using var file = new RecordFile(connectionString, "MYLIB", "CUSTOMER");  // member *FIRST
+await file.OpenAsync(RecordFileAccess.ReadWrite);   // record format read through SQL (QSYS2)
+
+for (var r = await file.ReadFirstAsync(); r != null; r = await file.ReadNextAsync())
+    Console.WriteLine($"{r["ID"]} {r["NAME"]}");
+
+Record? c = await file.ReadByKeyAsync(42);                           // key equal
+Record? next = await file.ReadByKeyAsync(new object?[] { 42 }, KeySearch.After);
+
+var n = file.NewRecord();
+n["ID"] = 43; n["NAME"] = "New customer"; n["BALANCE"] = 0m;
+await file.WriteAsync(n);
+
+c = await file.ReadByKeyAsync(42);
+c!["BALANCE"] = 100.25m;
+await file.UpdateCurrentAsync(c);   // updates the record last read
+
+await file.ReadByKeyAsync(43);
+await file.DeleteCurrentAsync();    // deletes the record last read
+```
+
+- **Reads** — `ReadFirstAsync`, `ReadLastAsync`, `ReadNextAsync`, `ReadPreviousAsync`,
+  `ReadByKeyAsync` (Equal, After, AtOrAfter, Before, AtOrBefore; give the leading key
+  fields or all of them), `ReadByRecordNumberAsync`. `PositionBeforeFirstAsync` and
+  `PositionAfterLastAsync` move the cursor without reading. A read past the end, or of a
+  key that is not there, returns `null`.
+- **Access** — `RecordFileAccess.ReadOnly` (the default) opens for input with a read
+  lock; `ReadWrite` opens for input, output, update and delete, and a record read is
+  locked for update until the next operation. Set `ArrivalSequence = true` before opening
+  to read a keyed file in arrival order.
+- **Record format** — `OpenAsync(access)` reads the fields and key fields from
+  `QSYS2.SYSFILES`, `SYSCOLUMNS`, `SYSKEYS` and `SYSKEYCST` through a `Db2Connection`.
+  To skip that, pass your own: `new RecordFormat("CUSTR", new[] { new RecordField("ID",
+  RecordFieldType.Integer), new RecordField("NAME", RecordFieldType.Char, 30) }, new[] {
+  "ID" })` and `OpenAsync(format, access)`; `RecordFormat.LoadAsync(db2Connection,
+  library, file)` gives the catalog's version.
+- **Values** — `Record` fields are .NET values: `string` for character and graphic
+  fields (trailing blanks removed), `decimal` for packed and zoned, `short`/`int`/`long`,
+  `float`/`double`, `DateTime` for DATE and TIMESTAMP, `TimeSpan` for TIME, `byte[]` for
+  binary, and `null` for SQL nulls in null-capable fields. `GetValue<T>` converts.
+- **Sign-on** — the user and password go in a DDM security check as JTOpen sends them:
+  an encrypted password substitute (DES for QPWDLVL 0/1, SHA-1 for 2/3); the password
+  itself is never sent.
+- **Errors** — `RecordAccessException` with the CPF `MessageId` (`CPF4101` when the file
+  is not found, for example), the DDM reply code point, or the security check code.
+- **Not supported** — commitment control, record blocking, logical files with more than
+  one record format, LOB/XML/DECFLOAT/DATALINK fields, records longer than 32 KB, and
+  date/time fields in formats other than *ISO. Each `RecordFile` has its own DDM
+  connection; there is no pooling.
+- If your project also uses xUnit, `Record` is ambiguous with `Xunit.Record`; add
+  `using Record = SharpSeries.RecordAccess.Record;`.
 
 ---
 

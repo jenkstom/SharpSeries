@@ -14,6 +14,8 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **Full ADO.NET implementation** — `DbConnection`, `DbCommand`, `DbDataReader`, `DbTransaction`, `DbParameter`
 - **Host server protocol** — talks to the IBM i database host server (QZDASOINIT) directly, with sign-on, server-side cancel and the server mapper
 - **IBM i data queues** — write, read (destructive), and peek `*DTAQ` entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
+- **Spooled files** — list, read (raw or as text lines from *SCS), hold, release and delete spooled files over the network print server
+- **Record-level access** — open a physical or logical file member over DDM and read (sequentially, by key or by record number), write, update and delete records
 - **Server-side parameter binding** — `?` markers bound on the server, with output, input/output and return-value parameters for stored procedures
 - **Stored procedure result sets** — every result set a procedure returns, read with `NextResult()`
 - **Prepared statements** — `Prepare()` keeps the statement on the server, so each later run is one round trip
@@ -163,6 +165,12 @@ SharpSeries/
 │   ├── DataQueueConnection
 │   ├── DataQueue / KeyedDataQueue
 │   └── DataQueueEntry / DataQueueAttributes
+├── Printing/          # Spooled files over the network print server
+│   ├── SpooledFileConnection
+│   └── SpooledFiles (*SCS to text)
+├── RecordAccess/      # Record-level access over DDM
+│   ├── RecordFile
+│   └── Record / RecordFormat / RecordField
 ├── HostServer/        # Host server wire protocols
 │   ├── HostServerSessionBase (shared sign-on/mapper)
 │   ├── HostServerConnectionManager (SQL)

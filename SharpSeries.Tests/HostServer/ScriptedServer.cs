@@ -47,6 +47,12 @@ internal sealed class ScriptedServer : IDisposable
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException) { }
+        catch (Exception)
+        {
+            // A failing script closes the connection so the client fails instead of waiting.
+            _client?.Dispose();
+            throw;
+        }
     }
 
     private static async Task<byte[]?> ReadHostServerAsync(NetworkStream s)
