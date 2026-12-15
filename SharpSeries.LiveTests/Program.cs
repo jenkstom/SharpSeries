@@ -5,6 +5,7 @@ using System.Numerics;
 using SharpSeries.Commands;
 using SharpSeries.Data;
 using SharpSeries.DataQueues;
+using SharpSeries.Ifs;
 using SharpSeries.Logging;
 using SharpSeries.SystemApi;
 using SharpSeries.Types;
@@ -957,6 +958,78 @@ Add("sysapi", "reads system values and the job, uses a user space and the user's
     var removed = queue.ReceiveAsync(MessageSelection.Any, last.Key, ReceiveAction.Remove).GetAwaiter().GetResult();
     Equal(text, removed?.Text, "message received again by key and removed");
     Console.WriteLine($"    message key {Convert.ToHexString(last.Key)} from {last.SendingJob} at {last.SentAt}");
+});
+
+Add("ifs", "writes, reads, lists, renames and deletes IFS files under /tmp", () =>
+{
+    string dir = $"/tmp/sslt-{Guid.NewGuid():N}"[..20];
+    var conn = new IfsConnection(Cs());
+    try { conn.OpenAsync().GetAwaiter().GetResult(); }
+    catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+    {
+        conn.Dispose();
+        throw new Skip($"the file server dropped the connection: {ex.Message}");
+    }
+    try
+    {
+        var fs = new IfsFileSystem(conn);
+        Check(conn.DatastreamLevel >= 16, $"datastream level {conn.DatastreamLevel} >= 16");
+        fs.CreateDirectory(dir);
+        Check(fs.GetInfo(dir).IsDirectory, "new directory is a directory");
+
+        var bytes = Enumerable.Range(0, 1000).Select(i => (byte)(i * 7)).ToArray();
+        fs.WriteAllBytes($"{dir}/bin.dat", bytes);
+        Check(bytes.AsSpan().SequenceEqual(fs.ReadAllBytes($"{dir}/bin.dat")), "binary file read back");
+
+        const string text = "Grüße, IFS! € 日本";
+        fs.WriteAllTextAsync($"{dir}/text.txt", text).GetAwaiter().GetResult();
+        Equal(text, fs.ReadAllTextAsync($"{dir}/text.txt").GetAwaiter().GetResult(), "text read back");
+        var info = fs.GetInfo($"{dir}/text.txt");
+        Equal(1208, info.Ccsid, "text file CCSID tag");
+        Equal((long)System.Text.Encoding.UTF8.GetByteCount(text), info.Length, "text file size");
+        Check(info.Owner is { Length: > 0 }, $"owner reported ({info.Owner})");
+        Check(info.Modified > DateTimeOffset.UtcNow.AddHours(-1) && info.Modified < DateTimeOffset.UtcNow.AddHours(1), $"modified time {info.Modified:u} is now");
+
+        var big = new byte[1_500_000];
+        new Random(42).NextBytes(big);
+        using (var s = fs.CreateAsync($"{dir}/big.bin").GetAwaiter().GetResult())
+        {
+            for (int at = 0; at < big.Length; at += 100_000)
+                s.Write(big, at, Math.Min(100_000, big.Length - at));
+            s.Flush();
+            s.Position = 1_000_000;
+            var part = new byte[10];
+            s.ReadExactly(part);
+            Check(big.AsSpan(1_000_000, 10).SequenceEqual(part), "seek and read inside the big file");
+        }
+        using (var s = fs.Append($"{dir}/big.bin"))
+            s.Write([1, 2, 3]);
+        var back = fs.ReadAllBytesAsync($"{dir}/big.bin").GetAwaiter().GetResult();
+        Equal(big.Length + 3, back.Length, "big file size after append");
+        Check(big.AsSpan().SequenceEqual(back.AsSpan(0, big.Length)), "big file read back");
+        Equal(big.Length + 3L, fs.GetInfo($"{dir}/big.bin").Length, "big file size from list attributes");
+
+        fs.CreateDirectory($"{dir}/sub");
+        fs.Rename($"{dir}/bin.dat", $"{dir}/sub/moved.dat");
+        Check(!fs.Exists($"{dir}/bin.dat") && fs.Exists($"{dir}/sub/moved.dat"), "renamed into the subdirectory");
+        var names = fs.ListDirectory(dir).Select(e => e.Name).OrderBy(n => n, StringComparer.Ordinal).ToList();
+        Equal("big.bin,sub,text.txt", string.Join(",", names), "directory listing");
+        Equal("text.txt", string.Join(",", fs.ListDirectory(dir, "*.txt").Select(e => e.Name)), "pattern listing");
+
+        try { fs.ReadAllBytes($"{dir}/missing"); throw new CheckFailed("reading a missing file did not fail"); }
+        catch (IfsException ex) { Check(ex.IsNotFound, $"missing file reports not found ({ex.ReturnCode})"); }
+    }
+    finally
+    {
+        try
+        {
+            if (!conn.IsOpen) conn.Open();
+            var fs = new IfsFileSystem(conn);
+            if (fs.Exists(dir)) fs.DeleteDirectory(dir, recursive: true);
+            Check(!fs.Exists(dir), "test directory deleted");
+        }
+        finally { conn.Dispose(); }
+    }
 });
 
 // ---------------------------------------------------------------------------
