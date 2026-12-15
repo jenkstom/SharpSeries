@@ -14,6 +14,7 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **Full ADO.NET implementation** — `DbConnection`, `DbCommand`, `DbDataReader`, `DbTransaction`, `DbParameter`
 - **Host server protocol** — talks to the IBM i database host server (QZDASOINIT) directly, with sign-on, server-side cancel and the server mapper
 - **IBM i data queues** — write, read (destructive), and peek `*DTAQ` entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
+- **CL commands, program calls and system APIs** — run CL commands and call programs and service program procedures over the remote command host server, with job log messages, typed parameter converters, and wrappers for system values, job information, message queues and user spaces
 - **Server-side parameter binding** — `?` markers bound on the server, with output, input/output and return-value parameters for stored procedures
 - **Stored procedure result sets** — every result set a procedure returns, read with `NextResult()`
 - **Prepared statements** — `Prepare()` keeps the statement on the server, so each later run is one round trip

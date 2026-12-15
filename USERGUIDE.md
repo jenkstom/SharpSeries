@@ -11,6 +11,7 @@ Welcome to the **SharpSeries** driver user guide. This library is a high-perform
 6. [Transactions](#transactions)
 7. [Auto-Commit Behavior](#auto-commit-behavior)
 8. [IBM i Data Queues](#ibm-i-data-queues)
+9. [CL Commands, Program Calls and System APIs](#cl-commands-program-calls-and-system-apis)
 9. [iSeries Specifics](#iseries-specifics)
 10. [Samples](#samples)
 11. [License](#license)
@@ -499,6 +500,102 @@ Console.WriteLine($"{attrs.QueueType}, max entry {attrs.MaxEntryLength} bytes");
 - **Errors** — server rejections surface as `DataQueueException` with the raw
   `ReturnCode` and, when available, the CPF `MessageId` (e.g. `CPF9801` when the queue
   does not exist).
+
+---
+
+## CL Commands, Program Calls and System APIs
+
+`CommandConnection` (namespace `SharpSeries.Commands`) talks to the remote command host
+server (QZRCSRVS, service `as-rmtcmd`, port 8475; 9475 with `Encrypt=true`). It runs CL
+commands and calls programs in a server job signed on as the connection's user. It takes
+the same connection string as `Db2Connection`, and its sessions are pooled the same way.
+
+```csharp
+using SharpSeries.Commands;
+
+await using var cmd = new CommandConnection("Server=myibmi;User ID=MYUSER;Password=secret");
+
+CommandResult result = await cmd.RunCommandAsync("CRTDTAARA DTAARA(MYLIB/MYAREA) TYPE(*CHAR) LEN(20)");
+if (!result.Success)
+    foreach (HostMessage m in result.Messages)
+        Console.WriteLine($"{m.Id} ({m.Type}, severity {m.Severity}): {m.Text}\n{m.SecondLevelText}");
+```
+
+Each `HostMessage` has `Id`, `Type`, `Severity`, `Text`, `SecondLevelText` (help text; the
+server returns it from IBM i 5.4 on), `SubstitutionData`, `MessageFile`/`MessageLibrary`
+and, on newer releases, its `Key`. You can also have failures throw:
+
+- Set `cmd.ThrowOnFailure = true`, or call `result.ThrowIfFailed()`, to get a
+  `CommandException` carrying `Messages` and the last `MessageId` (for example `CPF9801`).
+- `MessageOption` controls which messages come back: `All` (the default), `UpTo10` or `None`.
+- `Nlv` picks the message language (`"2924"` English, the default). Set it before opening.
+
+### Calling programs
+
+Build parameters with `ProgramParameter` and the converters in `HostData`. The converters
+handle text in a CCSID, `BINARY(2/4/8)`, `PACKED(p,s)` and `ZONED(p,s)`.
+
+```csharp
+var parameters = new[]
+{
+    ProgramParameter.Input(HostData.Text("ABC", 10)),       // input only
+    ProgramParameter.Input(HostData.Packed(12.50m, 7, 2)),  // PACKED(7,2)
+    ProgramParameter.InputOutput(HostData.Int32(1), 4),     // sent and returned
+    ProgramParameter.Output(100),                           // filled by the program
+    ProgramParameter.Null(),                                // null pointer
+};
+ProgramCallResult call = await cmd.CallProgramAsync("MYLIB", "MYPGM", parameters);
+call.ThrowIfFailed();
+int count = HostData.ReadInt32(call.GetOutput(2));
+string name = HostData.ReadText(call.GetOutput(3), cmd.JobCcsid);
+```
+
+A call the server reports as failed (for example, a program that does not exist) returns
+`Success == false` with the job log messages. Service program procedures are called through QZRUCLSP. They take at most 7
+parameters, each passed by reference or by value (`ParameterPassing.ByValue`, for 4-byte
+integers), and can return an integer:
+
+```csharp
+var r = await cmd.CallServiceProgramAsync("MYLIB", "MYSRVPGM", "addOne",
+    [ProgramParameter.Input(HostData.Int32(41), ParameterPassing.ByValue)],
+    ServiceProgramReturnFormat.Integer);
+Console.WriteLine(r.ReturnValue);   // 42 (r.Errno holds errno)
+```
+
+### System APIs
+
+The namespace `SharpSeries.SystemApi` wraps common APIs. A failed API throws
+`CommandException`.
+
+```csharp
+using SharpSeries.SystemApi;
+
+SystemValue date = await SystemValues.GetAsync(cmd, "QDATE");       // QWCRSVAL; .Text or .Integer
+JobInfo job = await JobInfo.GetCurrentAsync(cmd);                   // QUSRJOBI JOBI0100: 123456/QUSER/QZRCSRVS
+
+var queue = MessageQueue.ForCurrentUser(cmd);                       // or new MessageQueue(cmd, "MYLIB", "MYMSGQ")
+await queue.SendInformationalAsync("Nightly run complete");         // QMHSNDM *INFO
+QueuedMessage? m = await queue.ReceiveAsync(MessageSelection.Last); // QMHRCVM RCVM0200, by type or by key
+if (m != null) await queue.ReceiveAsync(MessageSelection.Any, m.Key, ReceiveAction.Remove);
+
+var space = new UserSpace(cmd, "MYLIB", "MYSPACE");
+await space.CreateAsync(4096, replace: true);                       // QUSCRTUS
+await space.WriteTextAsync(0, "hello");                             // QUSCHGUS
+string text = await space.ReadTextAsync(0, 5);                      // QUSRTVUS
+await space.DeleteAsync();                                          // QUSDLTUS
+```
+
+### Behavior Notes
+
+- **One request at a time** — concurrent calls on one `CommandConnection` wait their
+  turn. Use a connection each for parallel work.
+- **Job state persists** — library list changes and other job state stay with the
+  pooled server job and carry over to the next user of the session. Use `Pooling=false`
+  when that matters.
+- **Text CCSID** — names and API text are encoded in the server job's CCSID, which the
+  server reports at connect (`cmd.JobCcsid`). Commands go as UTF-16 on IBM i 5.4 and later.
+- **Protocol errors** — return codes that mean the server could not process the
+  request throw `CommandException` and drop the session.
 
 ---
 
