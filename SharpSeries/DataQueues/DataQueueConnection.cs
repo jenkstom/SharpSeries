@@ -71,6 +71,9 @@ public sealed class DataQueueConnection : IDisposable
     internal DataQueueConnectionManager Session
         => _session ?? throw new InvalidOperationException("The DataQueueConnection is not open. Call OpenAsync first.");
 
+    /// <summary>Synchronous form of <see cref="OpenAsync"/>.</summary>
+    public void Open() => OpenAsync().GetAwaiter().GetResult();
+
     /// <summary>
     /// Asynchronously opens the connection: retrieves an established session from the
     /// pool or connects, authenticates, and performs the data queue exchange-attributes

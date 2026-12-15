@@ -39,6 +39,7 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | **Port** | Host server port to connect to directly (the database server is usually 8471). When empty, the driver asks the IBM i Server Mapper on port 449, which is the usual choice. | (empty) |
 | **Database** | Relational database (RDB) name, such as an independent ASP's database. Empty uses the system database. A name the server does not know fails Open. `Db2Connection.Database` reports the RDB actually in use. | (empty) |
 | **Default Schema** | Schema for unqualified names. Empty leaves the server default: the user profile's name with SQL naming, the library list with system naming. Upper-cased unless delimited, which the connection string needs in single quotes: `Default Schema='"MyLib"'`. | (empty) |
+| **Libraries** | Libraries for the server job's library list, separated by commas or spaces (JTOpen's "libraries"). Without `*LIBL` the list replaces the user part of the library list; with it, libraries before `*LIBL` go in front of the job's list and the ones after it at the end: `Libraries=APPLIB,*LIBL,UTILLIB`. With SQL naming and no Default Schema, the first library becomes the default schema; a Default Schema not in the list is added at its front. A library that does not exist or is already in the list is skipped with a warning in the log. | (empty) |
 | **User ID** | Your IBM i user profile | (required) |
 | **Password** | Your IBM i password | (required) |
 | **Naming** | Naming convention: `SQL` (schema.table) or `System` (library/file) | `SQL` |
@@ -483,10 +484,33 @@ DataQueueAttributes attrs = await queue.GetAttributesAsync();
 Console.WriteLine($"{attrs.QueueType}, max entry {attrs.MaxEntryLength} bytes");
 ```
 
-### Behavior Notes
+### Creating, Clearing and Deleting Queues
 
-- **Queues must exist first** — create them with the `CRTDTAQ` command; the driver only
-  reads, writes, and peeks entries.
+```csharp
+var queue = new DataQueue(connection, "ORDERQ", "APPLIB");
+if (!await queue.ExistsAsync())
+    await queue.CreateAsync(maxEntryLength: 1000,
+        new DataQueueCreateOptions { SaveSenderInformation = true, Description = "Orders" });
+
+await queue.ClearAsync();   // remove every entry
+await queue.DeleteAsync();  // DLTDTAQ
+
+var keyed = new KeyedDataQueue(connection, "ORDERQK", "APPLIB");
+await keyed.CreateAsync(keyLength: 8, maxEntryLength: 1000);
+await keyed.ClearAsync("CUST0042");  // remove only the entries with this key
+```
+
+`DataQueueCreateOptions` also sets the public `Authority` (default `*LIBCRTAUT`), `Lifo`
+for a last-in first-out queue, and `ForceToAuxiliaryStorage`. A queue is created in a
+named library or `*CURLIB`, never `*LIBL`.
+
+### Synchronous Methods
+
+Every data queue operation also has a blocking form without the `Async` suffix
+(`Open`, `Write`, `Read`, `Peek`, `GetAttributes`, `Create`, `Clear`, `Delete`, `Exists`),
+for code that cannot await.
+
+### Behavior Notes
 - **Waiting reads hold the session** — a `ReadAsync` with a wait time occupies the
   connection's server session until an entry arrives or the wait expires. Give each
   concurrent long-waiting consumer its own `DataQueueConnection`.

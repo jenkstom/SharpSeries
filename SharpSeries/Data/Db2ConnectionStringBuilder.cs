@@ -96,6 +96,22 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
         set => this["Default Schema"] = value;
     }
 
+    /// <summary>
+    /// Libraries for the server job's library list, separated by commas or spaces, as
+    /// JTOpen's "libraries" property: <c>Libraries=APPLIB,UTILLIB</c> replaces the user
+    /// part of the library list; with <c>*LIBL</c> in the list, the libraries before it
+    /// are added to the front of the job's list and the ones after it to the end
+    /// (<c>Libraries=APPLIB,*LIBL,UTILLIB</c>). With SQL naming and no Default Schema,
+    /// the first library also becomes the default schema; a Default Schema not in the
+    /// list is added at its front. A library that does not exist or is already in the
+    /// list is skipped without an error.
+    /// </summary>
+    public string Libraries
+    {
+        get => TryGetValue("Libraries", out var v) ? v?.ToString() ?? "" : "";
+        set => this["Libraries"] = value;
+    }
+
     /// <summary>The session settings these keys ask for; throws for an unknown Naming value.</summary>
     internal SharpSeries.HostServer.ConnectOptions ConnectOptions
     {
@@ -112,8 +128,13 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
                 ? schema[1..^1].Replace("\"\"", "\"")
                 : schema.ToUpperInvariant();
             string database = Database.Trim();
+            var libraries = SharpSeries.HostServer.LibraryList.Parse(Libraries, schema.Length > 0 ? schema : null);
+            // JTOpen: with SQL naming, the first library listed is the default schema.
+            if (schema.Length == 0 && !system && libraries?.First is { } first && !Libraries.TrimStart().StartsWith(','))
+                schema = first.Length >= 2 && first[0] == '"' ? first[1..^1] : first;
             return new(system, schema.Length > 0 ? schema : null, database.Length > 0 ? database : null)
             {
+                Libraries = libraries,
                 LobThreshold = LobThreshold,
                 ReadOnly = ReadOnly,
                 Tls = TlsOptions,

@@ -153,4 +153,29 @@ public class DataQueueConnectionManager : HostServerSessionBase
 
         throw new InvalidOperationException($"Unexpected data queue attributes reply: 0x{replyId:X4}.");
     }
+
+    /// <summary>Creates a data queue (see <see cref="DataQueueExecutor.WriteCreate"/>).</summary>
+    public Task CreateAsync(byte[] name, byte[] library, int maxEntryLength, byte authority, bool saveSenderInformation, byte queueType, int keyLength, bool forceToAuxiliaryStorage, byte[] description, CancellationToken cancellationToken = default)
+        => SendForCommonReplyAsync(DataQueueExecutor.WriteCreate(name, library, maxEntryLength, authority, saveSenderInformation, queueType, keyLength, forceToAuxiliaryStorage, description), "create", cancellationToken);
+
+    /// <summary>Deletes a data queue.</summary>
+    public Task DeleteAsync(byte[] name, byte[] library, CancellationToken cancellationToken = default)
+        => SendForCommonReplyAsync(DataQueueExecutor.WriteDelete(name, library), "delete", cancellationToken);
+
+    /// <summary>Removes every entry of a data queue, or of a keyed queue only those with <paramref name="key"/>.</summary>
+    public Task ClearAsync(byte[] name, byte[] library, byte[]? key, CancellationToken cancellationToken = default)
+        => SendForCommonReplyAsync(DataQueueExecutor.WriteClear(name, library, key), "clear", cancellationToken);
+
+    private async Task SendForCommonReplyAsync(byte[] packet, string operation, CancellationToken cancellationToken)
+    {
+        Db2Logger.Trace($"[{nameof(DataQueueConnectionManager)}] Data queue {operation}.");
+        await SendPacketAsync(packet, cancellationToken).ConfigureAwait(false);
+        var reply = await ReceiveReplyWithBodyAsync(DataQueueExecutor.CommonReplyId, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Data queue server dropped the connection during {operation}.");
+        if (DataQueueExecutor.GetReplyId(reply) != DataQueueExecutor.CommonReplyId)
+            throw new InvalidOperationException($"Unexpected data queue {operation} reply: 0x{DataQueueExecutor.GetReplyId(reply):X4}.");
+        var (rc, messageBytes) = DataQueueExecutor.ParseCommonReply(reply);
+        if (rc != DataQueueExecutor.RcSuccess)
+            throw DataQueueException.Create(rc, messageBytes, operation);
+    }
 }

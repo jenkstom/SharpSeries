@@ -101,6 +101,24 @@ public class HostServerConnectionManager : HostServerSessionBase
                 $"The server has no relational database named '{wanted}' (it connected to '{attributes.RelationalDatabaseName}'). Check Database in the connection string; WRKRDBDIRE lists the names.");
         }
 
+        if (Options.Libraries is { } libraries)
+        {
+            if (!await AddLibrariesAsync(libraries, cancellationToken).ConfigureAwait(false) && libraries.Names.Count > 1)
+            {
+                // The server stops at the first library it cannot add (verified on V7R5),
+                // so add them one at a time, skipping those that fail. A list that starts
+                // with a missing library still replaces the user list from the first one added.
+                bool clear = libraries.Indicators[0] == 'C';
+                for (int i = 0; i < libraries.Names.Count; i++)
+                {
+                    if (await AddLibrariesAsync(libraries.Single(i, clear ? 'C' : libraries.Indicators[i]), cancellationToken).ConfigureAwait(false))
+                        clear = false;
+                    else
+                        Db2Logger.Warn($"[{nameof(HostServerConnectionManager)}] Library {libraries.Names[i]} was not added to the library list: it does not exist, is not authorized or is already in the list.");
+                }
+            }
+        }
+
         ClientSupport = ClientSupportFor(ServerAttributes?.FunctionalLevel);
         if (ClientSupport is uint support)
         {
@@ -111,6 +129,34 @@ public class HostServerConnectionManager : HostServerSessionBase
         if (Options.Package is { } package)
             await CreatePackageAsync(package, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>The native database (NDB) server ID, which the Add Library List request is sent to.</summary>
+    public const ushort NativeDatabaseServerId = 0xE005;
+
+    /// <summary>
+    /// Formats the Add Library List request (0x180C) JTOpen's JDLibraryList sends to the
+    /// native database server (0xE005), with the list of libraries parameter (0x3813).
+    /// </summary>
+    public static byte[] WriteAddLibraryList(LibraryList libraries)
+        => new DbRequest(0x180C, DbRequest.Ors.ReturnData | DbRequest.Ors.MessageId | DbRequest.Ors.FirstLevelText, serverId: NativeDatabaseServerId)
+            .Add(0x3813, libraries.ToParameter())
+            .ToArray();
+
+    /// <summary>
+    /// Sends an Add Library List request. False if the server reported that a library was
+    /// not added (error class 5, return code 1301: it does not exist or is already in the
+    /// list), which JTOpen treats as a warning; throws for any other error.
+    /// </summary>
+    private async Task<bool> AddLibrariesAsync(LibraryList libraries, CancellationToken cancellationToken)
+    {
+        var reply = await ExchangeAsync(WriteAddLibraryList(libraries), "Setting the library list", cancellationToken).ConfigureAwait(false);
+        if (reply.ErrorClass == 0) return true;
+        if (reply.ErrorClass == 5 && reply.ReturnCode == 1301) return false;
+        throw reply.ToException("Setting the library list");
+    }
+
+    /// <inheritdoc/>
+    protected override bool AcceptsReplyFrom(ushort serverId) => serverId == NativeDatabaseServerId;
 
     /// <summary>The client support information sent at connect, or null if none was.</summary>
     public uint? ClientSupport { get; private set; }

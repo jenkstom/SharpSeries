@@ -354,6 +354,12 @@ public abstract class HostServerSessionBase
     /// <summary>
     /// Helper to await a specific reply packet without returning a body payload.
     /// </summary>
+    /// <summary>
+    /// Whether a reply from another server ID is expected on this connection, such as the
+    /// native database server's (0xE005) on a database connection.
+    /// </summary>
+    protected virtual bool AcceptsReplyFrom(ushort serverId) => false;
+
     protected async Task<byte[]> ReceiveReplyAsync(ushort expectedReplyCodePoint, CancellationToken cancellationToken)
         => await ReceiveReplyWithBodyAsync(expectedReplyCodePoint, cancellationToken).ConfigureAwait(false)
            ?? throw new IOException("Host Server closed the connection before replying.");
@@ -399,7 +405,7 @@ public abstract class HostServerSessionBase
             ushort repId = BinaryPrimitives.ReadUInt16BigEndian(result.AsSpan(18, 2));
             Db2Logger.Debug($"[{GetType().Name}] Received {totalLength} bytes, ReqRep ID 0x{repId:X4}");
 
-            if (serverId != ServerId)
+            if (serverId != ServerId && !AcceptsReplyFrom(serverId))
                 throw new InvalidDataException($"Reply is for server 0x{serverId:X4}, not 0x{ServerId:X4}.");
             if (repId != expectedReplyCodePoint && repId != AlternateReplyId)
                 throw new InvalidDataException($"Expected reply 0x{expectedReplyCodePoint:X4} but received 0x{repId:X4}.");

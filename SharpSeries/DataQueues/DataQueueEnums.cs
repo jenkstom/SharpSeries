@@ -39,3 +39,41 @@ public enum KeySearchType
     /// <summary>Match a key greater than or equal to the search key.</summary>
     GreaterThanOrEqual,
 }
+
+/// <summary>The public authority given to a data queue created by this client (CRTDTAQ AUT).</summary>
+public enum DataQueueAuthority
+{
+    /// <summary>The library's create authority (*LIBCRTAUT), the default.</summary>
+    LibraryCreateAuthority,
+
+    /// <summary>*ALL.</summary>
+    All,
+
+    /// <summary>*CHANGE.</summary>
+    Change,
+
+    /// <summary>*EXCLUDE.</summary>
+    Exclude,
+
+    /// <summary>*USE.</summary>
+    Use,
+}
+
+/// <summary>How a new data queue is created (the other parameters of CRTDTAQ).</summary>
+public sealed record DataQueueCreateOptions
+{
+    /// <summary>The public authority (default *LIBCRTAUT).</summary>
+    public DataQueueAuthority Authority { get; init; } = DataQueueAuthority.LibraryCreateAuthority;
+
+    /// <summary>Whether entries carry sender information (SENDERID(*YES)); default false.</summary>
+    public bool SaveSenderInformation { get; init; }
+
+    /// <summary>For a non-keyed queue, first in first out (the default) or last in first out.</summary>
+    public bool Lifo { get; init; }
+
+    /// <summary>Whether entries are forced to auxiliary storage as they are written (FORCE(*YES)); default false.</summary>
+    public bool ForceToAuxiliaryStorage { get; init; }
+
+    /// <summary>The text description, up to 50 characters.</summary>
+    public string Description { get; init; } = "";
+}

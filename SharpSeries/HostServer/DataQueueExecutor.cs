@@ -49,7 +49,10 @@ public static class DataQueueExecutor
     public const ushort ExchangeAttributesRequestId = 0x0000;
     public const ushort QueryAttributesRequestId = 0x0001;
     public const ushort ReadRequestId = 0x0002;
+    public const ushort CreateRequestId = 0x0003;
+    public const ushort DeleteRequestId = 0x0004;
     public const ushort WriteRequestId = 0x0005;
+    public const ushort ClearRequestId = 0x0006;
 
     // Reply ReqRep IDs (JTOpen DQ*ReplyDataStream classes).
     public const ushort ExchangeAttributesReplyId = 0x8000;
@@ -207,6 +210,61 @@ public static class DataQueueExecutor
             BinaryPrimitives.WriteUInt16BigEndian(buffer.Span.Slice(52, 2), KeyCodePoint);
             key.CopyTo(buffer.Span.Slice(54, key.Length));
         }
+    }
+
+    /// <summary>
+    /// Formats a create data queue request (JTOpen DQCreateDataStream): a 100-byte packet
+    /// whose template holds the queue and library, the maximum entry length (4), the
+    /// public authority (1: '0' *ALL, '1' *CHANGE, '2' *EXCLUDE, '3' *USE, '4'
+    /// *LIBCRTAUT), save sender information ('0'/'1'), the type ('0' FIFO, '1' LIFO,
+    /// '2' keyed), the key length (2), force to auxiliary storage ('0'/'1') and a
+    /// 50-byte description.
+    /// </summary>
+    public static byte[] WriteCreate(byte[] name, byte[] library, int maxEntryLength, byte authority, bool saveSenderInformation, byte queueType, int keyLength, bool forceToAuxiliaryStorage, byte[] description)
+    {
+        if (description.Length != 50)
+            throw new ArgumentException("The description must be 50 bytes.", nameof(description));
+        byte[] packet = new byte[100];
+        HostServerSessionBase.WriteHostServerEnvelope(packet, DataQueueServerId, 100, templateLength: 80, CreateRequestId, correlation: 0);
+        WriteQueueAndLibrary(packet, name, library);
+        BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(40, 4), maxEntryLength);
+        packet[44] = authority;
+        packet[45] = saveSenderInformation ? EbcdicTrue : EbcdicFalse;
+        packet[46] = queueType;
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(47, 2), (ushort)keyLength);
+        packet[49] = forceToAuxiliaryStorage ? EbcdicTrue : EbcdicFalse;
+        description.CopyTo(packet, 50);
+        return packet;
+    }
+
+    /// <summary>Formats a delete data queue request (JTOpen DQDeleteDataStream): the queue and library only.</summary>
+    public static byte[] WriteDelete(byte[] name, byte[] library)
+    {
+        byte[] packet = new byte[40];
+        HostServerSessionBase.WriteHostServerEnvelope(packet, DataQueueServerId, 40, templateLength: 20, DeleteRequestId, correlation: 0);
+        WriteQueueAndLibrary(packet, name, library);
+        return packet;
+    }
+
+    /// <summary>
+    /// Formats a clear data queue request (JTOpen DQClearDataStream): the queue and
+    /// library, a keyed flag, and for a keyed clear the key (0x5002), which removes only
+    /// the entries with that key.
+    /// </summary>
+    public static byte[] WriteClear(byte[] name, byte[] library, byte[]? key)
+    {
+        if (key != null) ValidateKey(key);
+        byte[] packet = new byte[key == null ? 41 : 47 + key.Length];
+        HostServerSessionBase.WriteHostServerEnvelope(packet, DataQueueServerId, (uint)packet.Length, templateLength: 21, ClearRequestId, correlation: 0);
+        WriteQueueAndLibrary(packet, name, library);
+        packet[40] = key == null ? EbcdicFalse : EbcdicTrue;
+        if (key != null)
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(41, 4), (uint)(6 + key.Length));
+            BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(45, 2), KeyCodePoint);
+            key.CopyTo(packet, 47);
+        }
+        return packet;
     }
 
     /// <summary>

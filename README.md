@@ -13,7 +13,7 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **Pure managed C#** — no IBM client software or native dependencies
 - **Full ADO.NET implementation** — `DbConnection`, `DbCommand`, `DbDataReader`, `DbTransaction`, `DbParameter`
 - **Host server protocol** — talks to the IBM i database host server (QZDASOINIT) directly, with sign-on, server-side cancel and the server mapper
-- **IBM i data queues** — write, read (destructive), and peek `*DTAQ` entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
+- **IBM i data queues** — create, clear and delete `*DTAQ` objects; write, read (destructive), and peek entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
 - **Server-side parameter binding** — `?` markers bound on the server, with output, input/output and return-value parameters for stored procedures
 - **Stored procedure result sets** — every result set a procedure returns, read with `NextResult()`
 - **Prepared statements** — `Prepare()` keeps the statement on the server, so each later run is one round trip
@@ -122,7 +122,7 @@ await keyed.WriteAsync(key: "CUST0042", data: orderPayload);
 KeyedDataQueueEntry? e = await keyed.ReadAsync("CUST0042", KeySearchType.Equal, waitSeconds: 10);
 ```
 
-Queues must already exist on the system (create them with `CRTDTAQ`). A read with a wait time holds the connection's server session until an entry arrives or the wait expires, so give concurrent long-waiting consumers their own `DataQueueConnection`.
+Queues can be created, cleared and deleted from code (`CreateAsync`, `ClearAsync`, `DeleteAsync`), and every operation has a synchronous form. A read with a wait time holds the connection's server session until an entry arrives or the wait expires, so give concurrent long-waiting consumers their own `DataQueueConnection`.
 
 ## Connection Strings
 
@@ -135,6 +135,7 @@ Queues must already exist on the system (create them with `CRTDTAQ`). A read wit
 | **Database**| RDB name, e.g. an independent ASP's database     | *(system RDB)*   |
 | **Naming**  | `SQL` (schema.table) or `System` (library/file)  | `SQL`            |
 | **Default Schema** | Schema for unqualified names              | *(server default)* |
+| **Libraries**      | Library list for the job (`A,*LIBL,B`)    | *(none)* |
 | **CCSID**   | Data queue text encoding (SQL needs none)        | `37` (US English)|
 | **Read Only** | `true` to prevent write operations              | `false`          |
 | **Encrypt** | `true` for TLS (ports 9471/9472)                 | `false`          |

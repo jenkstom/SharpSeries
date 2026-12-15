@@ -50,6 +50,7 @@ public class DataQueueException : Exception
                 "CPF9802" or "CPF2189" => "User is not authorized to the data queue.",
                 "CPF9820" or "CPF2182" => "User is not authorized to the library.",
                 "CPF9502" => "Cannot use a keyed data queue API against a non-keyed data queue.",
+                "CPF9870" => "The data queue already exists.",
                 "CPF9506" => "Cannot use a non-keyed data queue API against a keyed data queue; use KeyedDataQueue.",
                 _ => messageText ?? "The data queue request failed a server-side check."
             },

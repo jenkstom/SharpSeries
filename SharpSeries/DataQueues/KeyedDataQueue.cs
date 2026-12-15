@@ -41,6 +41,60 @@ public class KeyedDataQueue : DataQueue
     }
 
     /// <summary>
+    /// Creates the queue as a keyed queue with keys of <paramref name="keyLength"/> bytes
+    /// (1 to 256) and entries of up to <paramref name="maxEntryLength"/> bytes (1 to 64512).
+    /// </summary>
+    public Task CreateAsync(int keyLength, int maxEntryLength, DataQueueCreateOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        if (keyLength < DataQueueExecutor.MinKeyLength || keyLength > DataQueueExecutor.MaxKeyLength)
+            throw new ArgumentOutOfRangeException(nameof(keyLength), keyLength, $"Keys are {DataQueueExecutor.MinKeyLength} to {DataQueueExecutor.MaxKeyLength} bytes.");
+        return CreateCoreAsync(maxEntryLength, keyLength, options, cancellationToken);
+    }
+
+    /// <summary>Synchronous form of <see cref="CreateAsync(int, int, DataQueueCreateOptions?, CancellationToken)"/>.</summary>
+    public void Create(int keyLength, int maxEntryLength, DataQueueCreateOptions? options = null)
+        => CreateAsync(keyLength, maxEntryLength, options).GetAwaiter().GetResult();
+
+    /// <summary>Removes the entries with this text key, encoded with the connection's CCSID.</summary>
+    public Task ClearAsync(string key, CancellationToken cancellationToken = default)
+        => ClearAsync(EncodeKey(key), cancellationToken);
+
+    /// <summary>Removes the entries with this key.</summary>
+    public Task ClearAsync(byte[] key, CancellationToken cancellationToken = default)
+    {
+        ValidateKeyLength(key);
+        return Connection.Session.ClearAsync(_nameBytes, _libraryBytes, key, cancellationToken);
+    }
+
+    /// <summary>Synchronous form of <see cref="ClearAsync(string, CancellationToken)"/>.</summary>
+    public void Clear(string key) => ClearAsync(key).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="ClearAsync(byte[], CancellationToken)"/>.</summary>
+    public void Clear(byte[] key) => ClearAsync(key).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="WriteAsync(string, string, CancellationToken)"/>.</summary>
+    public void Write(string key, string data) => WriteAsync(key, data).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="WriteAsync(byte[], byte[], CancellationToken)"/>.</summary>
+    public void Write(byte[] key, byte[] data) => WriteAsync(key, data).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="ReadAsync(string, KeySearchType, int, CancellationToken)"/>.</summary>
+    public KeyedDataQueueEntry? Read(string key, KeySearchType searchType = KeySearchType.Equal, int waitSeconds = 0)
+        => ReadAsync(key, searchType, waitSeconds).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="ReadAsync(byte[], KeySearchType, int, CancellationToken)"/>.</summary>
+    public KeyedDataQueueEntry? Read(byte[] key, KeySearchType searchType = KeySearchType.Equal, int waitSeconds = 0)
+        => ReadAsync(key, searchType, waitSeconds).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="PeekAsync(string, KeySearchType, int, CancellationToken)"/>.</summary>
+    public KeyedDataQueueEntry? Peek(string key, KeySearchType searchType = KeySearchType.Equal, int waitSeconds = 0)
+        => PeekAsync(key, searchType, waitSeconds).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="PeekAsync(byte[], KeySearchType, int, CancellationToken)"/>.</summary>
+    public KeyedDataQueueEntry? Peek(byte[] key, KeySearchType searchType = KeySearchType.Equal, int waitSeconds = 0)
+        => PeekAsync(key, searchType, waitSeconds).GetAwaiter().GetResult();
+
+    /// <summary>
     /// Reads the first entry matching the text key search, removing it from the queue.
     /// </summary>
     /// <param name="key">The key to search for, encoded with the connection's CCSID.</param>

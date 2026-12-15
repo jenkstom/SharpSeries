@@ -376,6 +376,28 @@ Add("nested", "updates rows one by one while a reader over them stays open", () 
     TryExec(c, $"DROP TABLE {lib}.SSLT_N");
 });
 
+Add("libraries", "sets the job's library list and default schema from Libraries", () =>
+{
+    string UserLibs(DbConnection c)
+    {
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT SCHEMA_NAME FROM QSYS2.LIBRARY_LIST_INFO WHERE TYPE = 'USER' ORDER BY ORDINAL_POSITION";
+        using var r = cmd.ExecuteReader();
+        var names = new List<string>();
+        while (r.Read()) names.Add(r.GetString(0).Trim());
+        return string.Join(",", names);
+    }
+    using (var c = Open($"Libraries=QGPL,{lib}"))
+    {
+        Equal($"QGPL,{lib}", UserLibs(c), "replaced user library list");
+        Equal("QGPL", Convert.ToString(Scalar(c, "VALUES CURRENT SCHEMA"))!.Trim(), "default schema is the first library");
+    }
+    using (var c = Open($"Libraries={lib},*LIBL;Naming=System"))
+        Check(UserLibs(c).StartsWith(lib + ","), $"library added in front of *LIBL ({UserLibs(c)})");
+    using (var c = Open($"Libraries=SSLTNOLIB,{lib}"))
+        Equal(lib, UserLibs(c), "a missing library is skipped and the rest still replace the list");
+});
+
 Add("autocommit", "keeps each statement outside a transaction without a COMMIT", () =>
 {
     using var c = Open();

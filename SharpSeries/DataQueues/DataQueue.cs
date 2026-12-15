@@ -6,8 +6,8 @@ namespace SharpSeries.DataQueues;
 /// <summary>
 /// Represents an IBM i data queue (*DTAQ object). Supports non-keyed (FIFO/LIFO)
 /// queues; for keyed queues use <see cref="KeyedDataQueue"/>.
-/// Queues must already exist (e.g. created with the CRTDTAQ command); this class
-/// reads, writes, and peeks entries.
+/// This class creates, deletes and clears the queue, and writes, reads and peeks its
+/// entries. Every operation has a synchronous form, which blocks on the asynchronous one.
 /// </summary>
 public class DataQueue
 {
@@ -95,6 +95,91 @@ public class DataQueue
     /// </summary>
     public Task<DataQueueAttributes> GetAttributesAsync(CancellationToken cancellationToken = default)
         => Connection.Session.GetAttributesAsync(_nameBytes, _libraryBytes, cancellationToken);
+
+    /// <summary>
+    /// Creates the queue as a FIFO or LIFO queue whose entries are up to
+    /// <paramref name="maxEntryLength"/> bytes (1 to 64512), as CRTDTAQ does.
+    /// </summary>
+    public Task CreateAsync(int maxEntryLength, DataQueueCreateOptions? options = null, CancellationToken cancellationToken = default)
+        => CreateCoreAsync(maxEntryLength, keyLength: 0, options, cancellationToken);
+
+    /// <summary>Synchronous form of <see cref="CreateAsync(int, DataQueueCreateOptions?, CancellationToken)"/>.</summary>
+    public void Create(int maxEntryLength, DataQueueCreateOptions? options = null)
+        => CreateAsync(maxEntryLength, options).GetAwaiter().GetResult();
+
+    /// <summary>Creates the queue; a non-zero key length makes it a keyed queue.</summary>
+    protected Task CreateCoreAsync(int maxEntryLength, int keyLength, DataQueueCreateOptions? options, CancellationToken cancellationToken)
+    {
+        if (maxEntryLength < 1 || maxEntryLength > DataQueueExecutor.MaxEntryLength)
+            throw new ArgumentOutOfRangeException(nameof(maxEntryLength), maxEntryLength, $"The maximum entry length must be 1 to {DataQueueExecutor.MaxEntryLength} bytes.");
+        if (Library is "*LIBL")
+            throw new InvalidOperationException("A data queue is created in a named library or *CURLIB, not *LIBL.");
+        options ??= new DataQueueCreateOptions();
+        if (options.Description.Length > 50)
+            throw new ArgumentException("The description is at most 50 characters.", nameof(options));
+        byte authority = options.Authority switch
+        {
+            DataQueueAuthority.All => 0xF0,
+            DataQueueAuthority.Change => 0xF1,
+            DataQueueAuthority.Exclude => 0xF2,
+            DataQueueAuthority.Use => 0xF3,
+            _ => 0xF4,
+        };
+        byte type = keyLength > 0 ? (byte)0xF2 : options.Lifo ? (byte)0xF1 : (byte)0xF0;
+        byte[] description = CcsidConverter.GetBytes(Connection.Ccsid, options.Description);
+        if (description.Length > 50)
+            throw new ArgumentException("The description is longer than 50 bytes in the connection's CCSID.", nameof(options));
+        byte[] padded = new byte[50];
+        padded.AsSpan().Fill(0x40);
+        description.CopyTo(padded, 0);
+        return Connection.Session.CreateAsync(_nameBytes, _libraryBytes, maxEntryLength, authority, options.SaveSenderInformation, type, keyLength, options.ForceToAuxiliaryStorage, padded, cancellationToken);
+    }
+
+    /// <summary>Deletes the queue (DLTDTAQ).</summary>
+    public Task DeleteAsync(CancellationToken cancellationToken = default)
+        => Connection.Session.DeleteAsync(_nameBytes, _libraryBytes, cancellationToken);
+
+    /// <summary>Synchronous form of <see cref="DeleteAsync"/>.</summary>
+    public void Delete() => DeleteAsync().GetAwaiter().GetResult();
+
+    /// <summary>Removes every entry from the queue.</summary>
+    public Task ClearAsync(CancellationToken cancellationToken = default)
+        => Connection.Session.ClearAsync(_nameBytes, _libraryBytes, key: null, cancellationToken);
+
+    /// <summary>Synchronous form of <see cref="ClearAsync(CancellationToken)"/>.</summary>
+    public void Clear() => ClearAsync().GetAwaiter().GetResult();
+
+    /// <summary>Whether the queue exists: false if the server reports it, or its library, missing.</summary>
+    public async Task<bool> ExistsAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await GetAttributesAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (DataQueueException ex) when (ex.MessageId is "CPF9801" or "CPF2105" or "CPF9810")
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Synchronous form of <see cref="ExistsAsync"/>.</summary>
+    public bool Exists() => ExistsAsync().GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="WriteAsync(string, CancellationToken)"/>.</summary>
+    public void Write(string data) => WriteAsync(data).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="WriteAsync(byte[], CancellationToken)"/>.</summary>
+    public void Write(byte[] data) => WriteAsync(data).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="ReadAsync"/>.</summary>
+    public DataQueueEntry? Read(int waitSeconds = 0) => ReadAsync(waitSeconds).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="PeekAsync"/>.</summary>
+    public DataQueueEntry? Peek(int waitSeconds = 0) => PeekAsync(waitSeconds).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous form of <see cref="GetAttributesAsync"/>.</summary>
+    public DataQueueAttributes GetAttributes() => GetAttributesAsync().GetAwaiter().GetResult();
 
     /// <summary>
     /// Validates the wait argument against the server's accepted range.

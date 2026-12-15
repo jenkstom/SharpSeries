@@ -207,4 +207,49 @@ public class DataQueueRequestGoldenTests
         DataQueueExecutor.WriteRead(buffer, Name, Library, new byte[2], 0, false, key, out int length);
         Assert.Equal(54 + 256, length);
     }
+
+    private static byte[] Header(int length, int templateLength, ushort reqRep) => Concat(
+        new byte[] { 0, 0, (byte)(length >> 8), (byte)length },
+        new byte[] { 0x00, 0x00, 0xE0, 0x07 },
+        new byte[8],
+        new byte[] { (byte)(templateLength >> 8), (byte)templateLength, (byte)(reqRep >> 8), (byte)reqRep });
+
+    [Fact]
+    public void CreateMatchesJtopenLayout()
+    {
+        byte[] description = new byte[50];
+        Array.Fill(description, (byte)0x40);
+        Ebcdic("Orders").CopyTo(description, 0);
+
+        byte[] packet = DataQueueExecutor.WriteCreate(Name, Library, 1000, authority: 0xF4, saveSenderInformation: true,
+            queueType: 0xF2, keyLength: 8, forceToAuxiliaryStorage: false, description);
+
+        byte[] expected = Concat(
+            Header(100, 80, 0x0003),
+            Ebcdic("QTEST     "), Ebcdic("MYLIB     "),
+            new byte[] { 0x00, 0x00, 0x03, 0xE8 },   // max entry length 1000
+            new byte[] { 0xF4 },                     // *LIBCRTAUT
+            new byte[] { 0xF1 },                     // save sender information
+            new byte[] { 0xF2 },                     // keyed
+            new byte[] { 0x00, 0x08 },               // key length
+            new byte[] { 0xF0 },                     // no force to auxiliary storage
+            description);
+        Assert.Equal(expected, packet);
+    }
+
+    [Fact]
+    public void DeleteIsHeaderPlusQueueAndLibrary()
+        => Assert.Equal(Concat(Header(40, 20, 0x0004), Ebcdic("QTEST     "), Ebcdic("MYLIB     ")),
+            DataQueueExecutor.WriteDelete(Name, Library));
+
+    [Fact]
+    public void ClearAllAndClearByKeyMatchJtopenLayout()
+    {
+        Assert.Equal(Concat(Header(41, 21, 0x0006), Ebcdic("QTEST     "), Ebcdic("MYLIB     "), new byte[] { 0xF0 }),
+            DataQueueExecutor.WriteClear(Name, Library, key: null));
+
+        Assert.Equal(Concat(Header(50, 21, 0x0006), Ebcdic("QTEST     "), Ebcdic("MYLIB     "), new byte[] { 0xF1 },
+                new byte[] { 0x00, 0x00, 0x00, 0x09, 0x50, 0x02 }, new byte[] { 1, 2, 3 }),
+            DataQueueExecutor.WriteClear(Name, Library, key: new byte[] { 1, 2, 3 }));
+    }
 }
