@@ -16,6 +16,8 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **IBM i data queues** — create, clear and delete `*DTAQ` objects; write, read (destructive), and peek entries, including keyed queues with EQ/NE/GT/GE/LT/LE key search and sender information
 - **CL commands, program calls and system APIs** — run CL commands and call programs and service program procedures over the remote command host server, with job log messages, typed parameter converters, and wrappers for system values, job information, message queues and user spaces
 - **IBM i IFS files** — read, write, stream (seekable, 8-byte offsets), list, rename and delete integrated file system files and directories, with CCSID tagging, over the file host server
+- **Spooled files** — list, read (raw or as text lines from *SCS), hold, release and delete spooled files over the network print server
+- **Record-level access** — open a physical or logical file member over DDM and read (sequentially, by key or by record number), write, update and delete records
 - **Server-side parameter binding** — `?` markers bound on the server, with output, input/output and return-value parameters for stored procedures
 - **Stored procedure result sets** — every result set a procedure returns, read with `NextResult()`
 - **Named parameters** — `@name` / `:name` markers bound by name, as well as positional `?`
@@ -175,6 +177,12 @@ SharpSeries/
 │   ├── DataQueueConnection
 │   ├── DataQueue / KeyedDataQueue
 │   └── DataQueueEntry / DataQueueAttributes
+├── Printing/          # Spooled files over the network print server
+│   ├── SpooledFileConnection
+│   └── SpooledFiles (*SCS to text)
+├── RecordAccess/      # Record-level access over DDM
+│   ├── RecordFile
+│   └── Record / RecordFormat / RecordField
 ├── HostServer/        # Host server wire protocols
 │   ├── HostServerSessionBase (shared sign-on/mapper)
 │   ├── HostServerConnectionManager (SQL)

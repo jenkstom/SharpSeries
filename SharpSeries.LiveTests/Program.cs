@@ -8,6 +8,8 @@ using SharpSeries.DataQueues;
 using SharpSeries.Ifs;
 using SharpSeries.Logging;
 using SharpSeries.SystemApi;
+using SharpSeries.Printing;
+using SharpSeries.RecordAccess;
 using SharpSeries.Types;
 
 var argList = args.ToList();
@@ -1032,6 +1034,110 @@ Add("ifs", "writes, reads, lists, renames and deletes IFS files under /tmp", () 
     }
 });
 
+Add("spool", "creates a spooled file, lists, reads, holds, releases and deletes it", () =>
+{
+    // Tag the file with unique user data so only the spooled file made here is touched.
+    string tag = "SSLT" + Random.Shared.Next(100000, 999999);
+    using (var c = Open())
+    {
+        Exec(c, $"CALL QSYS2.QCMDEXC('OVRPRTF FILE(QPRTLIBL) USRDTA({tag}) OVRSCOPE(*JOB)')");
+        try { Exec(c, "CALL QSYS2.QCMDEXC('DSPLIBL OUTPUT(*PRINT)')"); }
+        finally { TryExec(c, "CALL QSYS2.QCMDEXC('DLTOVR FILE(QPRTLIBL) LVL(*JOB)')"); }
+    }
+    using var sp = new SpooledFileConnection(Cs());
+    try { sp.OpenAsync().GetAwaiter().GetResult(); }
+    catch (IOException ex)
+    {
+        // Remove the spooled file made above through SQL, then skip.
+        using (var c = Open())
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT JOB_NAME, FILE_NUMBER FROM QSYS2.OUTPUT_QUEUE_ENTRIES_BASIC WHERE USER_DATA = ? AND SPOOLED_FILE_NAME = 'QPRTLIBL'";
+            cmd.Parameters.Add(new Db2Parameter { Value = tag });
+            var found = new List<(string Job, int Number)>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) found.Add((r.GetString(0).Trim(), Convert.ToInt32(r.GetValue(1))));
+            foreach (var (job, number) in found)
+                TryExec(c, $"CALL QSYS2.QCMDEXC('DLTSPLF FILE(QPRTLIBL) JOB({job}) SPLNBR({number})')");
+        }
+        throw new Skip($"the network print server dropped the connection: {ex.Message}");
+    }
+    var mine = sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult();
+    Equal(1, mine.Count, $"spooled files with user data {tag}");
+    var f = mine[0];
+    Console.WriteLine($"    {f} status {f.Status}, {f.Pages} page(s), queue {f.OutputQueueLibrary}/{f.OutputQueue}, created {f.CreatedAt}");
+    try
+    {
+        Equal("QPRTLIBL", f.Name, "spooled file name");
+        Equal(tag, f.UserData, "user data");
+        Check(f.CreatedAt != null, "creation time is reported");
+        var data = sp.ReadAllBytesAsync(f).GetAwaiter().GetResult();
+        var lines = SpooledFiles.ScsToLines(data, sp.ServerCcsid);
+        Console.WriteLine($"    read {data.Length} bytes, {lines.Count} lines; first: {lines.FirstOrDefault(l => l.Trim().Length > 0)?.Trim()}");
+        Check(lines.Any(l => l.Contains(lib)), $"the library list printout mentions {lib}");
+        sp.HoldAsync(f).GetAwaiter().GetResult();
+        Equal("*HELD", sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult().Single().Status, "status after hold");
+        sp.ReleaseAsync(f).GetAwaiter().GetResult();
+        Check(sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult().Single().Status != "*HELD", "status after release");
+    }
+    finally
+    {
+        sp.DeleteAsync(f).GetAwaiter().GetResult();
+    }
+    Equal(0, sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult().Count, "spooled files left after delete");
+});
+
+Add("rla", "record-level access over DDM: write, read, keyed read, update and delete", () =>
+{
+    using (var c = Open())
+    {
+        TryExec(c, $"DROP TABLE {lib}.SSLT_RLA");
+        Exec(c, $"CREATE TABLE {lib}.SSLT_RLA (ID INT NOT NULL PRIMARY KEY, NAME VARCHAR(20) NOT NULL, AMT DECIMAL(9, 2), D DATE)");
+    }
+    try
+    {
+        using var file = new RecordFile(Cs(), lib, "SSLT_RLA");
+        try { file.OpenAsync(RecordFileAccess.ReadWrite).GetAwaiter().GetResult(); }
+        catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+        {
+            throw new Skip($"the DDM server (port 446) dropped or refused the connection: {ex.Message}");
+        }
+        Console.WriteLine($"    format {file.Format!.Name}, {file.Format.RecordLength} bytes, key {string.Join(",", file.Format.KeyFields.Select(f => f.Name))}");
+        foreach (var (id, name, amt) in new[] { (3, "three", 3.30m), (1, "one", 1.10m), (2, "two", 2.20m) })
+        {
+            var r = file.NewRecord();
+            r["ID"] = id; r["NAME"] = name; r["AMT"] = amt;
+            if (id == 2) r["D"] = new DateTime(2026, 12, 14);
+            file.WriteAsync(r).GetAwaiter().GetResult();
+        }
+        var ids = new List<int>();
+        for (var r = file.ReadFirstAsync().GetAwaiter().GetResult(); r != null; r = file.ReadNextAsync().GetAwaiter().GetResult())
+            ids.Add(r.GetValue<int>("ID"));
+        Equal("1,2,3", string.Join(",", ids), "keyed sequential read order");
+        var two = file.ReadByKeyAsync(2).GetAwaiter().GetResult();
+        Check(two != null, "keyed read finds ID 2");
+        Equal("two|2.20|2026-12-14", $"{two!["NAME"]}|{two["AMT"]}|{two.GetValue<DateTime>("D"):yyyy-MM-dd}", "fields of ID 2");
+        Check(file.ReadByKeyAsync(9).GetAwaiter().GetResult() == null, "missing key gives null");
+        var after = file.ReadByKeyAsync(new object?[] { 1 }, KeySearch.After).GetAwaiter().GetResult();
+        Equal<int?>(2, after?.GetValue<int>("ID"), "first key after 1");
+        two = file.ReadByKeyAsync(2).GetAwaiter().GetResult()!;
+        two["NAME"] = "TWO"; two["AMT"] = 22.5m;
+        file.UpdateCurrentAsync(two).GetAwaiter().GetResult();
+        file.ReadByKeyAsync(3).GetAwaiter().GetResult();
+        file.DeleteCurrentAsync().GetAwaiter().GetResult();
+        var last = file.ReadLastAsync().GetAwaiter().GetResult();
+        Equal<int?>(2, last?.GetValue<int>("ID"), "last record after deleting 3");
+        file.CloseAsync().GetAwaiter().GetResult();
+        using var c = Open();
+        Equal("1:one:1.10|2:TWO:22.50", Scalar(c, $"SELECT LISTAGG(ID || ':' || NAME || ':' || AMT, '|') WITHIN GROUP (ORDER BY ID) FROM {lib}.SSLT_RLA") as string, "rows seen through SQL");
+    }
+    finally
+    {
+        using var c = Open();
+        TryExec(c, $"DROP TABLE {lib}.SSLT_RLA");
+    }
+});
+
 // ---------------------------------------------------------------------------
 
 if (argList.Remove("--list"))
@@ -1071,7 +1177,7 @@ foreach (var (name, about, run) in checks.Where(c => argList.Count == 0 || argLi
 
 using (var c = Open())
 {
-    foreach (var obj in new[] { "TABLE SSLT_P", "TABLE SSLT_LOB", "TABLE SSLT_K", "TABLE SSLT_RO", "FUNCTION SSLT_WRITE", "FUNCTION SSLT_WRITEN", "PROCEDURE SSLT_PROC", "PROCEDURE SSLT_RS", "TABLE SSLT_PR", "TABLE SSLT_N", "TABLE SSLT_A" })
+    foreach (var obj in new[] { "TABLE SSLT_P", "TABLE SSLT_LOB", "TABLE SSLT_K", "TABLE SSLT_RO", "FUNCTION SSLT_WRITE", "FUNCTION SSLT_WRITEN", "PROCEDURE SSLT_PROC", "PROCEDURE SSLT_RS", "TABLE SSLT_PR", "TABLE SSLT_N", "TABLE SSLT_A", "TABLE SSLT_RLA" })
     {
         var parts = obj.Split(' ');
         TryExec(c, $"DROP {parts[0]} {lib}.{parts[1]}");
