@@ -53,7 +53,7 @@ public class DatabaseFlowTests
 
         Assert.Equal(new[] { 1, 2, 3, 4, 5, 6 }, ReadAll(connection));
         Assert.Equal(
-            new ushort[] { CreateRpb, Prepare, OpenFetch, Fetch, Fetch, CloseCursor, DeleteRpb, Commit },
+            new ushort[] { CreateRpb, Prepare, OpenFetch, Fetch, Fetch, CloseCursor, DeleteRpb },
             server.RequestIds);
     }
 
@@ -123,7 +123,7 @@ public class DatabaseFlowTests
     }
 
     [Fact]
-    public async Task OutsideATransactionEachStatementIsCommitted()
+    public async Task OutsideATransactionAStatementTakesEffectWithoutACommit()
     {
         using var server = new FakeDatabaseServer();
         using var connection = await OpenAsync(server);
@@ -132,7 +132,9 @@ public class DatabaseFlowTests
         cmd.CommandText = "INSERT INTO T VALUES (1)";
         cmd.ExecuteNonQuery();
 
-        Assert.Equal(new ushort[] { CreateRpb, PrepareExecute, DeleteRpb, Commit }, server.RequestIds);
+        // The session runs at *NONE outside transactions: a COMMIT here would only close
+        // the cursors of other readers still open.
+        Assert.Equal(new ushort[] { CreateRpb, PrepareExecute, DeleteRpb }, server.RequestIds);
     }
 
     [Fact]

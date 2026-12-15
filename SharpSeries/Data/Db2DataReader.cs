@@ -20,8 +20,10 @@ public class Db2DataReader : DbDataReader
     
     // Components required to fetch further blocks and close the server-side cursor
     private readonly HostServerConnectionManager? _manager;
-    private readonly string? _cursorName;
     private bool? _hasRows;
+
+    // The result sets of a procedure still to come after the current one.
+    private int _resultSetsRemaining;
 
     // The session lease this reader belongs to; once its connection closes, the session
     // may belong to someone else and the reader must not talk to it.
@@ -45,12 +47,13 @@ public class Db2DataReader : DbDataReader
 
     internal Db2DataReader(QueryResult result, HostServerConnectionManager? manager, string? cursorName,
         Func<Func<HostServerConnectionManager, CancellationToken, Task<object>>, CancellationToken, Task<object>>? runner,
-        bool rollbackOnClose = false)
+        bool rollbackOnClose = false, int resultSetsRemaining = 0)
     {
         _rollbackOnClose = rollbackOnClose;
         _result = result ?? new QueryResult();
         _manager = manager;
-        _cursorName = cursorName ?? _result.CursorName;
+        if (cursorName != null) _result.CursorName = cursorName;
+        _resultSetsRemaining = Math.Max(resultSetsRemaining, 0);
         _leaseGeneration = manager?.LeaseGeneration ?? 0;
         _runner = runner;
     }
@@ -137,10 +140,10 @@ public class Db2DataReader : DbDataReader
     }
 
     /// <summary>
-    /// Closes the <see cref="Db2DataReader"/> object.
-    /// This also attempts to close the server-side cursor on the server.
-    /// Outside a transaction it then commits, releasing the read locks; inside a
-    /// transaction it leaves the unit of work alone.
+    /// Closes the <see cref="Db2DataReader"/> object, and its cursor on the server. It
+    /// commits nothing: outside a transaction the session runs without commitment control,
+    /// and inside one the unit of work is the transaction's. (A read-only connection's
+    /// reader rolls back the unit of work it ran its query in.)
     /// </summary>
     public override void Close()
     {
@@ -155,19 +158,17 @@ public class Db2DataReader : DbDataReader
             {
                 // A cursor is closed through the RPB that owns it; never "the latest" cursor,
                 // which may belong to another reader.
-                if (_cursorName != null && _result.RpbId > 0 && !_result.CursorClosedByServer)
-                    _manager.CloseCursorAsync(_cursorName, _result.RpbId).GetAwaiter().GetResult();
+                // A prepared command keeps its statement to run again; otherwise it goes too.
+                bool keep = _result.StatementKept;
+                if (_result.CursorName != null && _result.RpbId > 0 && !_result.CursorClosedByServer)
+                    _manager.CloseCursorAsync(_result.CursorName, _result.RpbId,
+                        keep ? HostServerConnectionManager.CursorReuse.Yes : HostServerConnectionManager.CursorReuse.No).GetAwaiter().GetResult();
 
-                if (_result.RpbId > 0)
+                if (_result.RpbId > 0 && !keep)
                     _manager.DeleteRpbAsync(_result.RpbId).GetAwaiter().GetResult();
 
-                if (!_manager.InTransaction)
-                {
-                    if (_rollbackOnClose)
-                        _manager.RollbackAsync().GetAwaiter().GetResult();
-                    else
-                        _manager.CommitAsync().GetAwaiter().GetResult();
-                }
+                if (!_manager.InTransaction && _rollbackOnClose)
+                    _manager.RollbackAsync().GetAwaiter().GetResult();
             }
             catch (Exception ex)
             {
@@ -221,10 +222,31 @@ public class Db2DataReader : DbDataReader
     }
 
     /// <summary>
-    /// Advances the reader to the next result when reading the results of batch SQL statements.
-    /// Currently not supported by this provider.
+    /// Advances the reader to the next result set a stored procedure returned, closing the
+    /// current one. Returns false when there are no more (and for a query, which has one).
     /// </summary>
-    public override bool NextResult() => false;
+    public override bool NextResult() => NextResultCoreAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>
+    /// Asynchronously advances the reader to the next result set a stored procedure
+    /// returned. Each one opens under the command's CommandTimeout.
+    /// </summary>
+    public override Task<bool> NextResultAsync(CancellationToken cancellationToken) => NextResultCoreAsync(cancellationToken);
+
+    private async Task<bool> NextResultCoreAsync(CancellationToken cancellationToken)
+    {
+        if (_isClosed)
+            throw new InvalidOperationException("The data reader is closed.");
+        if (_resultSetsRemaining <= 0 || !CanFetch)
+            return false;
+
+        _resultSetsRemaining--;
+        _lobCache.Clear();
+        _currentIndex = -1;
+        _hasRows = null;
+        await CallAsync(async (m, ct) => { await m.NextResultSetAsync(_result, ct).ConfigureAwait(false); return true; }, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
 
     /// <summary>
     /// Gets the value of the specified column in its native format.

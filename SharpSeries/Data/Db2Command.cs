@@ -55,7 +55,11 @@ public class Db2Command : DbCommand
     public override string CommandText
     {
         get => _commandText;
-        set => _commandText = value;
+        set
+        {
+            if (value != _commandText) Unprepare();
+            _commandText = value;
+        }
     }
 
     /// <summary>
@@ -74,7 +78,11 @@ public class Db2Command : DbCommand
     public override CommandType CommandType
     {
         get => _commandType;
-        set => _commandType = value;
+        set
+        {
+            if (value != _commandType) Unprepare();
+            _commandType = value;
+        }
     }
 
     /// <summary>
@@ -168,7 +176,12 @@ public class Db2Command : DbCommand
             throw new InvalidOperationException("Connection is read-only. ExecuteNonQuery is not allowed.");
 
         var statement = ResolveStatement();
-        var outcome = await RunAsync(db2conn, (manager, ct) => manager.ExecuteAsync(statement.Sql, statement.Bound, ct), cancellationToken).ConfigureAwait(false);
+        var outcome = await RunAsync(db2conn, async (manager, ct) =>
+        {
+            var prepared = await PreparedForAsync(manager, statement, ct).ConfigureAwait(false);
+            if (prepared?.StatementType == SharpSeries.HostServer.QueryExecutor.StatementTypeSelect) prepared = null;
+            return await manager.ExecuteAsync(statement.Sql, statement.Bound, prepared, ct).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
         statement.ApplyOutputs(outcome);
         return outcome.RowsAffected;
     }
@@ -192,14 +205,89 @@ public class Db2Command : DbCommand
     }
 
     /// <summary>
-    /// Checks that the command can run: an open connection, and as many parameter markers
-    /// as input and output parameters. The server prepares the statement each time it
-    /// runs (with extended dynamic support it reuses the SQL package's copy).
+    /// Prepares the statement on the server and keeps it there, so that each later
+    /// execution sends only its parameter values: one request instead of a prepare and an
+    /// execute. Checks first that there are as many parameter markers as input and output
+    /// parameters. Changing <see cref="CommandText"/> or <see cref="CommandType"/>,
+    /// disposing the command or closing the connection releases the statement; a command
+    /// that runs on another connection, or with SQL that changed, prepares again.
     /// </summary>
+    /// <exception cref="Db2Exception">The server rejected the statement.</exception>
     public override void Prepare()
     {
-        OpenConnection();
-        ResolveStatement();
+        var db2conn = OpenConnection();
+        var statement = ResolveStatement();
+        Unprepare();
+        _wantsPrepared = true;
+        RunAsync(db2conn, (manager, ct) => PreparedForAsync(manager, statement, ct), CancellationToken.None).GetAwaiter().GetResult();
+    }
+
+    /// <inheritdoc cref="Prepare"/>
+    public override Task PrepareAsync(CancellationToken cancellationToken = default)
+    {
+        var db2conn = OpenConnection();
+        var statement = ResolveStatement();
+        Unprepare();
+        _wantsPrepared = true;
+        return RunAsync(db2conn, (manager, ct) => PreparedForAsync(manager, statement, ct), cancellationToken);
+    }
+
+    // After Prepare: the statement kept on the server, while it is still there.
+    private SharpSeries.HostServer.ServerStatement? _prepared;
+    private bool _wantsPrepared;
+
+    /// <summary>
+    /// The prepared statement to run <paramref name="statement"/> with, preparing it (again)
+    /// when it is not on the server: first use, another connection, or SQL that changed.
+    /// Null when the command is not prepared, or when a reader still reads the statement
+    /// (it then runs as an unprepared one).
+    /// </summary>
+    private async Task<SharpSeries.HostServer.ServerStatement?> PreparedForAsync(SharpSeries.HostServer.HostServerConnectionManager manager, Statement statement, CancellationToken cancellationToken)
+    {
+        if (!_wantsPrepared) return null;
+        int parameterCount = statement.Bound?.Count ?? 0;
+        if (_prepared != null)
+        {
+            var state = manager.StateOf(_prepared);
+            bool matches = _prepared.Sql == statement.Sql && (parameterCount == 0 || _prepared.ParameterFormats != null);
+            if (state == SharpSeries.HostServer.HostServerConnectionManager.StatementState.Busy)
+                return null;
+            if (state == SharpSeries.HostServer.HostServerConnectionManager.StatementState.Ready)
+            {
+                if (matches) return _prepared;
+                await manager.DeleteRpbAsync(_prepared.RpbId, cancellationToken).ConfigureAwait(false);
+            }
+            _prepared = null;
+        }
+        _prepared = await manager.PrepareStatementAsync(statement.Sql, parameterCount, cancellationToken).ConfigureAwait(false);
+        return _prepared;
+    }
+
+    /// <summary>Releases the statement <see cref="Prepare"/> kept on the server, if any.</summary>
+    private void Unprepare()
+    {
+        _wantsPrepared = false;
+        var prepared = _prepared;
+        _prepared = null;
+        if (prepared == null) return;
+        try
+        {
+            // A reader still reading it closes the cursor; the connection's close (or
+            // return to the pool) then deletes the statement.
+            if (prepared.Session.StateOf(prepared) == SharpSeries.HostServer.HostServerConnectionManager.StatementState.Ready)
+                prepared.Session.DeleteRpbAsync(prepared.RpbId).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            SharpSeries.Logging.Db2Logger.Warn($"[{nameof(Db2Command)}] Releasing the prepared statement failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Releases the statement <see cref="Prepare"/> kept on the server.</summary>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) Unprepare();
+        base.Dispose(disposing);
     }
 
     /// <summary>
@@ -245,19 +333,28 @@ public class Db2Command : DbCommand
 
         var manager = db2conn.HostServerManager!;
 
-        // A procedure call returns no result set here: run it, and return an empty reader.
+        // A procedure call: run it, set its output parameters, and read the result sets it
+        // returned (NextResult moves from one to the next). None gives an empty reader.
         if (SharpSeries.HostServer.HostServerConnectionManager.StatementTypeOf(sql) == SharpSeries.HostServer.QueryExecutor.StatementTypeCall)
         {
-            var outcome = await RunAsync(db2conn, (m, ct) => m.ExecuteAsync(sql, statement.Bound, ct), cancellationToken).ConfigureAwait(false);
+            var (outcome, first) = await RunAsync(db2conn, async (m, ct) =>
+                await m.CallAsync(sql, statement.Bound, await PreparedForAsync(m, statement, ct).ConfigureAwait(false), ct).ConfigureAwait(false),
+                cancellationToken).ConfigureAwait(false);
             statement.ApplyOutputs(outcome);
-            return new Db2DataReader(new SharpSeries.HostServer.QueryResult { IsLastBlock = true });
+            if (first == null)
+                return new Db2DataReader(new SharpSeries.HostServer.QueryResult { IsLastBlock = true });
+            return new Db2DataReader(first, manager, cursorName: null,
+                runner: (operation, ct) => RunAsync(db2conn, operation, ct),
+                resultSetsRemaining: outcome.ResultSets - 1);
         }
 
         bool guard = db2conn.IsReadOnly && !manager.InTransaction;
         if (guard && !manager.UnderCommitmentControl)
             await RunAsync(db2conn, async (m, ct) => { await m.StartReadOnlyUnitOfWorkAsync(ct).ConfigureAwait(false); return 0; }, cancellationToken).ConfigureAwait(false);
 
-        var res = await RunAsync(db2conn, (m, ct) => m.OpenQueryAsync(sql, statement.Bound, ct), cancellationToken).ConfigureAwait(false);
+        var res = await RunAsync(db2conn, async (m, ct) =>
+            await m.OpenQueryAsync(sql, statement.Bound, await PreparedForAsync(m, statement, ct).ConfigureAwait(false), ct).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
         return new Db2DataReader(res, manager, cursorName: null,
             runner: (operation, ct) => RunAsync(db2conn, operation, ct),
             rollbackOnClose: guard);

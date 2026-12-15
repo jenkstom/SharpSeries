@@ -89,7 +89,8 @@ internal sealed class DbReply
                 SqlState: CcsidConverter.GetString(37, data.Slice(131, 5)),
                 Tokens: errml > 0 ? CcsidConverter.GetString(37, data.Slice(18, errml)) : "",
                 RowCount: BinaryPrimitives.ReadInt32BigEndian(data.Slice(104, 4)),
-                ReturnStatus: BinaryPrimitives.ReadInt32BigEndian(data.Slice(96, 4)));
+                ReturnStatus: BinaryPrimitives.ReadInt32BigEndian(data.Slice(96, 4)),
+                ResultSetCount: BinaryPrimitives.ReadInt32BigEndian(data.Slice(100, 4)));
         }
     }
 
@@ -105,11 +106,13 @@ internal sealed class DbReply
 
 /// <summary>The parts of an SQL communication area the provider reports.</summary>
 /// <param name="ReturnStatus">SQLERRD(1): after a CALL, the procedure's RETURN value.</param>
-internal sealed record SqlCa(int SqlCode, string SqlState, string Tokens, int RowCount, int ReturnStatus);
+/// <param name="ResultSetCount">SQLERRD(2): after a CALL, how many result sets the procedure returned.</param>
+internal sealed record SqlCa(int SqlCode, string SqlState, string Tokens, int RowCount, int ReturnStatus, int ResultSetCount = 0);
 
 /// <summary>What running a statement produced: rows affected, output parameters, return status.</summary>
 /// <param name="RowsAffected">Rows inserted, updated or deleted; -1 if not reported.</param>
 /// <param name="Outputs">One row holding every parameter's value after the call, in the
 /// format sent for it; null when there were no parameters.</param>
 /// <param name="ReturnStatus">A procedure's RETURN value (SQLERRD(1)).</param>
-internal sealed record StatementOutcome(int RowsAffected, QueryResult? Outputs, int ReturnStatus);
+/// <param name="ResultSets">For a CALL, the result sets the procedure returned (SQLERRD(2)).</param>
+internal sealed record StatementOutcome(int RowsAffected, QueryResult? Outputs, int ReturnStatus, int ResultSets = 0);

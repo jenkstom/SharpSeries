@@ -77,7 +77,9 @@ namespace SharpSeries.HostServer
 
         internal static DbRequest CreateRpbRequest(int rpbId, string statementName, string cursorName, SqlPackage? package)
         {
-            var request = new DbRequest(0x1D00, DbRequest.Ors.ReturnData | DbRequest.Ors.MessageId | DbRequest.Ors.FirstLevelText, rpbId)
+            // No reply, as JTOpen sends it (AS400JDBCStatement.syncRPB): an RPB that could not
+            // be created fails the request that uses it.
+            var request = new DbRequest(0x1D00, DbRequest.Ors.None, rpbId)
                 .AddName(0x3806, statementName)
                 .AddName(0x380B, cursorName);
             if (package != null)
@@ -95,10 +97,15 @@ namespace SharpSeries.HostServer
         public static void WritePrepareAndExecute(Memory<byte> buffer, int rpbId, string sql, string statementName, out int length)
             => CopyTo(PrepareAndExecuteRequest(rpbId, sql, statementName), buffer, out length);
 
-        internal static DbRequest PrepareAndExecuteRequest(int rpbId, string sql, string statementName)
-            => new DbRequest(0x180D, DbRequest.Ors.Diagnostics, rpbId)
+        internal static DbRequest PrepareAndExecuteRequest(int rpbId, string sql, string statementName, short? statementType = null)
+        {
+            var request = new DbRequest(0x180D, DbRequest.Ors.Diagnostics, rpbId)
                 .AddName(0x3806, statementName)
                 .AddStatementText(sql);
+            // A CALL says so, as JTOpen does, so the server keeps the procedure's result sets.
+            if (statementType is { } type) request.AddInt16(0x3812, type);
+            return request;
+        }
 
         /// <summary>
         /// Builds an Execute (0x1805) request for the statement prepared in RPB
@@ -186,6 +193,17 @@ namespace SharpSeries.HostServer
             if (parameters != null) request.Add(0x381F, parameters.Data);
             return request;
         }
+
+        /// <summary>
+        /// Builds an Open, Describe and Fetch (0x180E) request for the next result set a
+        /// procedure returned in RPB <paramref name="rpbId"/>. Unlike a query's open it asks
+        /// for the data format too, since the result set was never prepared. JTOpen opens it
+        /// with Open and Describe (0x1804) and then fetches; this saves the first fetch.
+        /// </summary>
+        internal static DbRequest OpenResultSetRequest(int rpbId)
+            => new DbRequest(0x180E, DbRequest.Ors.Diagnostics | DbRequest.Ors.DataFormat | DbRequest.Ors.ResultData, rpbId)
+                .AddByte(0x3809, 0x80)    // open attributes: read only
+                .AddInt32(0x380C, 256);   // blocking factor
 
         /// <summary>
         /// Reads the data format (column descriptions) and result data (rows) out of a reply.

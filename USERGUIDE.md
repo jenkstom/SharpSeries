@@ -168,8 +168,22 @@ command.ExecuteNonQuery();
 Console.WriteLine($"{balance.Value} (status {status.Value})");
 ```
 
-Output values come back in the parameter's declared SQL type. Result sets returned by a
-procedure are not read: `ExecuteReader` on a CALL runs it and returns an empty reader.
+Output values come back in the parameter's declared SQL type.
+
+Result sets a procedure returns (`DYNAMIC RESULT SETS`, cursors opened `WITH RETURN`) are
+read with `ExecuteReader`: the reader starts on the first one, and `NextResult()` moves to
+the next, returning `false` after the last. Output parameters are set as soon as
+`ExecuteReader` returns. A procedure that returns no result set gives an empty reader.
+Closing the reader early releases the result sets not yet read.
+
+```csharp
+command.CommandText = "CALL MYLIB.ORDERS_AND_LINES(?)";
+command.Parameters.Add(new Db2Parameter { Value = 123 });
+using var reader = command.ExecuteReader();
+while (reader.Read()) Console.WriteLine($"order {reader.GetInt32(0)}");
+reader.NextResult();
+while (reader.Read()) Console.WriteLine($"  line {reader.GetInt32(0)}");
+```
 
 ### Errors
 
@@ -186,8 +200,9 @@ catch (Db2Exception ex) when (ex.SqlState == "23505")
 }
 ```
 
-The connection stays usable after a `Db2Exception`. Outside a transaction the failed
-statement is rolled back; inside one, the transaction is left for you to roll back.
+The connection stays usable after a `Db2Exception`. Outside a transaction a failed
+statement changes nothing (each statement is atomic); inside one, the transaction is left
+for you to roll back.
 
 ### ExecuteScalar — Return a Single Value
 
@@ -219,8 +234,36 @@ authority to end the job (it runs as QUSER; \*JOBCTL special authority is enough
 the server refuses, a warning is logged and the job runs on until the command ends. Set
 `Cancel Ends Job=false` to leave such jobs running.
 
-Statements are prepared by the server each time they run. `Prepare()` only checks that the
-connection is open and the parameters match the markers.
+### Prepared Statements
+
+Without `Prepare()`, a statement is prepared by the server each time it runs: one round
+trip for a statement without parameters, two with them. `Prepare()` prepares it once and
+keeps it on the server, so each later run of the command (with new parameter values) is a
+single round trip and the server does not parse it again. This is worth doing for a
+statement run many times in a loop.
+
+```csharp
+using var insert = connection.CreateCommand();
+insert.CommandText = "INSERT INTO MYLIB.ITEMS VALUES (?, ?)";
+var id = new Db2Parameter { DbType = DbType.Int32 };
+var name = new Db2Parameter { DbType = DbType.String, Size = 40 };
+insert.Parameters.Add(id);
+insert.Parameters.Add(name);
+insert.Prepare();
+foreach (var item in items)
+{
+    id.Value = item.Id;
+    name.Value = item.Name;
+    insert.ExecuteNonQuery();
+}
+```
+
+The prepared statement belongs to the command and the connection's server session.
+Changing `CommandText` or `CommandType`, or disposing the command, releases it. If the
+connection was closed and opened again in between, the command prepares the statement
+again on its next run. While a reader of the command's own query is still open, running
+the command again works too: that run is prepared on its own, as an unprepared one. Keep the
+parameters' types the same between runs: the server prepared the statement for them.
 
 ---
 
@@ -353,11 +396,13 @@ catch (Exception ex)
 
 ## Auto-Commit Behavior
 
-When `ExecuteNonQuery` is called **without** an explicit transaction, the driver automatically commits after each successful statement. If a statement fails, the driver rolls back before throwing. This means:
+**Without** an explicit transaction, the connection runs with no commitment control (`*NONE`), as JTOpen does with auto-commit on: each statement's changes are permanent as soon as it completes, and the driver sends no COMMIT. This means:
 
-- **INSERT / UPDATE / DELETE** — auto-committed immediately after execution.
-- **DDL (CREATE TABLE, DROP TABLE, etc.)** — auto-committed immediately after execution.
-- **Failed statements** — rolled back automatically; no uncommitted state is left on the connection.
+- **INSERT / UPDATE / DELETE / DDL** — take effect immediately; tables need not be journaled.
+- **Failed statements** — change nothing; no uncommitted state is left on the connection.
+- **Open readers** — are not disturbed by other statements on the same connection, so you can, for example, update rows one at a time while reading a query over them.
+
+A `Read Only=true` connection is the exception: it runs its queries under commitment control and rolls each back when its reader closes (see [Read-only connections](#read-only-connections)).
 
 When an explicit transaction is started via `BeginTransaction()`, auto-commit is **not** applied: statements are neither committed after success nor rolled back after failure. You must call `Commit()` or `Rollback()` explicitly. Closing a data reader inside a transaction closes its cursor without committing.
 

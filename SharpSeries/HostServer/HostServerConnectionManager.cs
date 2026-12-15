@@ -315,7 +315,7 @@ public class HostServerConnectionManager : HostServerSessionBase
     /// session that does not otherwise run under it. The reader rolls it back on close.
     /// </summary>
     internal Task StartReadOnlyUnitOfWorkAsync(CancellationToken cancellationToken)
-        => ExecuteAsync("SET TRANSACTION ISOLATION LEVEL CS", null, autoCommit: false, cancellationToken);
+        => ExecuteAsync("SET TRANSACTION ISOLATION LEVEL CS", null, autoCommit: false, prepared: null, keepResults: false, cancellationToken);
 
     /// <summary>Function ID of the Create Package request (JTOpen DBSQLRequestDS.FUNCTIONID_CREATE_PACKAGE).</summary>
     public const ushort CreatePackageRequestId = 0x180F;
@@ -378,14 +378,66 @@ public class HostServerConnectionManager : HostServerSessionBase
     }
 
     /// <summary>
-    /// Creates the Request Parameter Block for a statement and records it as live.
+    /// Creates the Request Parameter Block for a statement and records it as live. Like
+    /// JTOpen (AS400JDBCStatement.syncRPB) it asks for no reply, so it costs no round trip:
+    /// an RPB that could not be created fails the request that uses it.
     /// </summary>
     private async Task CreateRpbAsync(int rpbId, string stmtName, string cursorName, CancellationToken cancellationToken)
     {
-        var reply = await ExchangeAsync(QueryExecutor.CreateRpbRequest(rpbId, stmtName, cursorName, package: null).ToArray(),
-            "Creating the statement", cancellationToken).ConfigureAwait(false);
-        reply.ThrowIfError("Creating the statement on the server");
+        await SendWithoutReplyAsync(QueryExecutor.CreateRpbRequest(rpbId, stmtName, cursorName, package: null).ToArray(), cancellationToken).ConfigureAwait(false);
         _liveRpbs[rpbId] = null;
+    }
+
+    /// <summary>Allocates a statement number and creates its RPB.</summary>
+    private async Task<ServerStatement> CreateStatementAsync(string sql, CancellationToken cancellationToken)
+    {
+        var statement = new ServerStatement(this, NextStatementId(), sql, StatementTypeOf(sql));
+        await CreateRpbAsync(statement.RpbId, statement.StatementName, statement.CursorName, cancellationToken).ConfigureAwait(false);
+        return statement;
+    }
+
+    /// <summary>Whether a kept statement can run now.</summary>
+    internal enum StatementState
+    {
+        /// <summary>Its RPB is gone, or belongs to another session or lease.</summary>
+        Gone,
+        /// <summary>Its RPB holds an open cursor (a reader is still reading it).</summary>
+        Busy,
+        /// <summary>It can run.</summary>
+        Ready,
+    }
+
+    internal StatementState StateOf(ServerStatement statement)
+    {
+        if (statement.Session != this || statement.LeaseGeneration != LeaseGeneration || IsBroken
+            || !_liveRpbs.TryGetValue(statement.RpbId, out var cursor))
+            return StatementState.Gone;
+        return cursor == null ? StatementState.Ready : StatementState.Busy;
+    }
+
+    /// <summary>
+    /// Prepares <paramref name="sql"/> into an RPB of its own and keeps it there, with the
+    /// columns and parameter markers the server described, until
+    /// <see cref="DeleteRpbAsync"/> releases it (or the connection closes).
+    /// </summary>
+    internal async Task<ServerStatement> PrepareStatementAsync(string sql, int parameterCount, CancellationToken cancellationToken)
+    {
+        Db2Logger.Trace($"[{nameof(HostServerConnectionManager)}] Preparing SQL ({parameterCount} parameter(s)): {DescribeSql(sql)}");
+        var statement = await CreateStatementAsync(sql, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var described = await PrepareAsync(statement.RpbId, sql, statement.StatementName, statement.StatementType,
+                describeParameters: parameterCount > 0, cancellationToken).ConfigureAwait(false);
+            statement.Columns.AddRange(described.Columns);
+            statement.RowSize = described.RowSize;
+            statement.ParameterFormats = described.ParameterFormats;
+            return statement;
+        }
+        catch (Exception ex) when (ex is Db2Exception && !IsBroken)
+        {
+            await DeleteRpbAsync(statement.RpbId, cancellationToken).ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>
@@ -397,7 +449,7 @@ public class HostServerConnectionManager : HostServerSessionBase
         foreach (var (rpbId, cursorName) in _liveRpbs.ToList())
         {
             if (cursorName != null)
-                await CloseCursorAsync(cursorName, rpbId, cancellationToken).ConfigureAwait(false);
+                await CloseCursorAsync(cursorName, rpbId, CursorReuse.No, cancellationToken).ConfigureAwait(false);
             await DeleteRpbAsync(rpbId, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -474,7 +526,7 @@ public class HostServerConnectionManager : HostServerSessionBase
 
         string level = MapIsolationLevel(isolationLevel);
         await CommitAsync(cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync($"SET TRANSACTION ISOLATION LEVEL {level}", null, autoCommit: false, cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync($"SET TRANSACTION ISOLATION LEVEL {level}", null, autoCommit: false, prepared: null, keepResults: false, cancellationToken).ConfigureAwait(false);
         InTransaction = true;
         Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Transaction started at isolation level {level}.");
     }
@@ -512,75 +564,130 @@ public class HostServerConnectionManager : HostServerSessionBase
     }
 
     /// <summary>
-    /// Executes a non-query SQL command (INSERT/UPDATE/DELETE).
-    /// Outside a transaction the statement is committed on success and rolled back on
-    /// failure. Inside a transaction neither happens: the caller decides.
+    /// Executes a non-query SQL command (INSERT/UPDATE/DELETE). Outside a transaction it
+    /// takes effect at once: the session runs without commitment control (*NONE), as
+    /// JTOpen's auto-commit does, so no COMMIT follows it (one would also close the
+    /// cursor of every reader still open). Inside a transaction the caller commits or
+    /// rolls back.
     /// </summary>
     public async Task<int> ExecuteSqlAsync(string sql, CancellationToken cancellationToken = default)
-        => (await ExecuteAsync(sql, null, !InTransaction, cancellationToken).ConfigureAwait(false)).RowsAffected;
+        => (await ExecuteAsync(sql, null, AutoCommit, prepared: null, keepResults: false, cancellationToken).ConfigureAwait(false)).Outcome.RowsAffected;
 
     /// <summary>
     /// Executes a statement that returns no result set, binding <paramref name="parameters"/>
     /// (one per parameter marker, in order) on the server. Output and input/output
     /// parameter values come back in <see cref="StatementOutcome.Outputs"/>.
-    /// Outside a transaction the statement is committed on success and rolled back on failure.
+    /// With <paramref name="prepared"/> (whose <see cref="StateOf"/> must be Ready) it runs
+    /// that statement again with a single Execute request.
     /// </summary>
-    internal Task<StatementOutcome> ExecuteAsync(string sql, IReadOnlyList<System.Data.Common.DbParameter>? parameters, CancellationToken cancellationToken)
-        => ExecuteAsync(sql, parameters, !InTransaction, cancellationToken);
+    internal async Task<StatementOutcome> ExecuteAsync(string sql, IReadOnlyList<System.Data.Common.DbParameter>? parameters, ServerStatement? prepared, CancellationToken cancellationToken)
+        => (await ExecuteAsync(sql, parameters, AutoCommit, prepared, keepResults: false, cancellationToken).ConfigureAwait(false)).Outcome;
 
-    private async Task<StatementOutcome> ExecuteAsync(string sql, IReadOnlyList<System.Data.Common.DbParameter>? parameters, bool autoCommit, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs a CALL and opens the first result set the procedure returned, if any (null when
+    /// there is none). Its RPB then stays until the reader closes (or, for a prepared
+    /// command, until the command releases it), and <see cref="NextResultSetAsync"/> moves
+    /// to the procedure's other result sets.
+    /// </summary>
+    internal async Task<(StatementOutcome Outcome, QueryResult? FirstResultSet)> CallAsync(string sql, IReadOnlyList<System.Data.Common.DbParameter>? parameters, ServerStatement? prepared, CancellationToken cancellationToken)
     {
-        Db2Logger.Trace($"[{nameof(HostServerConnectionManager)}] Executing SQL (autoCommit={autoCommit}, {parameters?.Count ?? 0} parameter(s)): {DescribeSql(sql)}");
+        var (outcome, statement) = await ExecuteAsync(sql, parameters, AutoCommit, prepared, keepResults: true, cancellationToken).ConfigureAwait(false);
+        if (outcome.ResultSets <= 0)
+            return (outcome, null);
+
+        var result = new QueryResult { RpbId = statement.RpbId, CursorName = statement.CursorName, StatementKept = prepared != null };
+        try
+        {
+            await OpenResultSetAsync(result, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is Db2Exception && !IsBroken && prepared == null)
+        {
+            await DeleteRpbAsync(statement.RpbId, cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+        return (outcome, result);
+    }
+
+    /// <summary>
+    /// Whether a statement run outside a transaction is committed (or, on failure, rolled
+    /// back) by the provider: only on a session under commitment control outside
+    /// transactions (<see cref="UnderCommitmentControl"/>). Otherwise the session runs at
+    /// *NONE and each statement takes effect as it runs.
+    /// </summary>
+    private bool AutoCommit => !InTransaction && UnderCommitmentControl;
+
+    private async Task<(StatementOutcome Outcome, ServerStatement Statement)> ExecuteAsync(string sql, IReadOnlyList<System.Data.Common.DbParameter>? parameters,
+        bool autoCommit, ServerStatement? prepared, bool keepResults, CancellationToken cancellationToken)
+    {
+        Db2Logger.Trace($"[{nameof(HostServerConnectionManager)}] Executing {(prepared != null ? "prepared " : "")}SQL (autoCommit={autoCommit}, {parameters?.Count ?? 0} parameter(s)): {DescribeSql(sql)}");
         NoteSessionEffects(sql);
 
-        int id = NextStatementId();
-        string stmtName = $"S{id:D6}";
-        string cursorName = $"C{id:D6}";
-        await CreateRpbAsync(id, stmtName, cursorName, cancellationToken).ConfigureAwait(false);
+        // A statement of its own, created here and deleted when done, unless the command
+        // prepared one to run again.
+        bool temporary = prepared == null;
+        var statement = prepared ?? await CreateStatementAsync(sql, cancellationToken).ConfigureAwait(false);
+        int id = statement.RpbId;
+        bool isCall = statement.StatementType == QueryExecutor.StatementTypeCall;
 
         DbReply reply;
         ParameterSet? bound = null;
         try
         {
-            if (parameters is not { Count: > 0 })
+            if (temporary && parameters is not { Count: > 0 })
             {
                 // Prepare and Execute (0x180D): compile and run in one request.
-                reply = await ExchangeAsync(QueryExecutor.PrepareAndExecuteRequest(id, sql, stmtName).ToArray(), "SQL execute", cancellationToken).ConfigureAwait(false);
+                reply = await ExchangeAsync(QueryExecutor.PrepareAndExecuteRequest(id, sql, statement.StatementName,
+                    isCall ? QueryExecutor.StatementTypeCall : null).ToArray(), "SQL execute", cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                // Prepare, describe the markers, send their format, then execute with the data.
-                var described = await PrepareAsync(id, sql, stmtName, StatementTypeOf(sql), describeParameters: true, cancellationToken).ConfigureAwait(false);
-                bound = ParameterEncoder.Encode(parameters, described.ParameterFormats);
-                await SendWithoutReplyAsync(QueryExecutor.ChangeDescriptorRequest(id, id, bound).ToArray(), cancellationToken).ConfigureAwait(false);
-                reply = await ExchangeAsync(QueryExecutor.ExecuteRequest(id, stmtName, bound).ToArray(), "SQL execute", cancellationToken).ConfigureAwait(false);
+                // Prepare and describe the markers (unless prepared already), send their
+                // format, then execute with the data.
+                var formats = temporary
+                    ? (await PrepareAsync(id, sql, statement.StatementName, statement.StatementType, describeParameters: true, cancellationToken).ConfigureAwait(false)).ParameterFormats
+                    : statement.ParameterFormats;
+                if (parameters is { Count: > 0 })
+                {
+                    bound = ParameterEncoder.Encode(parameters, formats);
+                    await SendWithoutReplyAsync(QueryExecutor.ChangeDescriptorRequest(id, id, bound).ToArray(), cancellationToken).ConfigureAwait(false);
+                }
+                reply = await ExchangeAsync(QueryExecutor.ExecuteRequest(id, statement.StatementName, bound).ToArray(), "SQL execute", cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is Db2Exception or ArgumentException or NotSupportedException && !IsBroken)
         {
-            await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+            if (temporary) await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
             if (autoCommit && ex is Db2Exception) await RollbackAsync(cancellationToken).ConfigureAwait(false);
             throw;
         }
 
         Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Execute reply: class={reply.ErrorClass}, rc={reply.ReturnCode}");
 
-        // The statement is finished with: free its RPB (and prepared statement) on the server.
-        await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+        var sqlca = reply.SqlCa;
+        int resultSets = isCall && !reply.IsError ? Math.Max(sqlca?.ResultSetCount ?? 0, 0) : 0;
+        bool keep = keepResults && resultSets > 0;
+
+        // The statement is finished with: free its RPB (and prepared statement) on the
+        // server, unless a reader is to read the procedure's result sets through it.
+        if (temporary && !keep)
+            await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+        else if (!temporary && !keep && resultSets > 0)
+            // A prepared CALL run for its outputs only: close the result sets, keep the statement.
+            await CloseCursorAsync(statement.CursorName, id, CursorReuse.Yes, cancellationToken).ConfigureAwait(false);
 
         if (reply.IsError)
         {
-            // In auto-commit mode, release whatever the failed statement locked.
-            // Inside a transaction the caller decides whether to roll back.
+            // Under commitment control outside a transaction, release whatever the failed
+            // statement locked. Inside a transaction the caller decides whether to roll back.
             if (autoCommit)
                 await RollbackAsync(cancellationToken).ConfigureAwait(false);
             throw reply.ToException("SQL execute");
         }
 
-        if (autoCommit)
+        // A commit would close the procedure's result sets before the reader reads them.
+        if (autoCommit && !keep)
             await CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        var sqlca = reply.SqlCa;
         QueryResult? outputs = null;
         if (bound != null && bound.Formats.Count > 0 && reply.Has(0x380E))
         {
@@ -588,7 +695,8 @@ public class HostServerConnectionManager : HostServerSessionBase
             outputs.Columns.AddRange(bound.Formats);
             QueryExecutor.ParseFormatAndResults(reply.Bytes, outputs);
         }
-        return new StatementOutcome(sqlca?.RowCount ?? QueryExecutor.ParseUpdateCount(reply.Bytes), outputs, sqlca?.ReturnStatus ?? 0);
+        var outcome = new StatementOutcome(sqlca?.RowCount ?? QueryExecutor.ParseUpdateCount(reply.Bytes), outputs, sqlca?.ReturnStatus ?? 0, resultSets);
+        return (outcome, statement);
     }
 
     /// <summary>The statement type (0x3812) JTOpen sends for a statement: CALL, SELECT or other.</summary>
@@ -637,26 +745,36 @@ public class HostServerConnectionManager : HostServerSessionBase
     /// <see cref="QueryResult.IsLastBlock"/> is set.
     /// </summary>
     public Task<QueryResult> OpenQueryAsync(string sql, CancellationToken cancellationToken = default)
-        => OpenQueryAsync(sql, null, cancellationToken);
+        => OpenQueryAsync(sql, null, prepared: null, cancellationToken);
 
     /// <summary>
     /// Opens a query with <paramref name="parameters"/> bound to its markers on the server,
-    /// and fetches the first block of rows.
+    /// and fetches the first block of rows. With <paramref name="prepared"/> (whose
+    /// <see cref="StateOf"/> must be Ready) it opens that statement's cursor again with a
+    /// single request, and closing the reader keeps the statement.
     /// </summary>
-    internal async Task<QueryResult> OpenQueryAsync(string sql, IReadOnlyList<System.Data.Common.DbParameter>? parameters, CancellationToken cancellationToken)
+    internal async Task<QueryResult> OpenQueryAsync(string sql, IReadOnlyList<System.Data.Common.DbParameter>? parameters, ServerStatement? prepared, CancellationToken cancellationToken)
     {
-        Db2Logger.Trace($"[{nameof(HostServerConnectionManager)}] OpenQueryAsync called for SQL: {DescribeSql(sql)}");
+        Db2Logger.Trace($"[{nameof(HostServerConnectionManager)}] Opening {(prepared != null ? "prepared " : "")}query: {DescribeSql(sql)}");
         NoteSessionEffects(sql);
 
-        int id = NextStatementId();
-        string stmtName = $"S{id:D6}";
-        string cursorName = $"C{id:D6}";
-        await CreateRpbAsync(id, stmtName, cursorName, cancellationToken).ConfigureAwait(false);
+        var statement = prepared ?? await CreateStatementAsync(sql, cancellationToken).ConfigureAwait(false);
+        int id = statement.RpbId;
+        string cursorName = statement.CursorName;
 
         try
         {
             bool bind = parameters is { Count: > 0 };
-            var result = await PrepareAsync(id, sql, stmtName, StatementTypeSelectValue, bind, cancellationToken).ConfigureAwait(false);
+            QueryResult result;
+            if (prepared == null)
+            {
+                result = await PrepareAsync(id, sql, statement.StatementName, StatementTypeSelectValue, bind, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                result = new QueryResult { RowSize = prepared.RowSize, ParameterFormats = prepared.ParameterFormats, StatementKept = true };
+                result.Columns.AddRange(prepared.Columns);
+            }
 
             ParameterSet? bound = null;
             if (bind)
@@ -684,10 +802,47 @@ public class HostServerConnectionManager : HostServerSessionBase
         }
         catch (Exception ex) when (ex is Db2Exception or ArgumentException or NotSupportedException && !IsBroken)
         {
-            // The server rejected the query: release the RPB before reporting it.
-            await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+            // The server rejected the query: release the RPB before reporting it (a prepared
+            // command keeps its statement).
+            if (prepared == null)
+                await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Opens the next result set a procedure returned in <paramref name="result"/>'s RPB
+    /// and reads its columns and first block of rows into it.
+    /// </summary>
+    private async Task OpenResultSetAsync(QueryResult result, CancellationToken cancellationToken)
+    {
+        var reply = await ExchangeAsync(QueryExecutor.OpenResultSetRequest(result.RpbId).ToArray(), "result set open", cancellationToken).ConfigureAwait(false);
+        Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Result set open reply: class={reply.ErrorClass}, rc={reply.ReturnCode}");
+
+        var end = ClassifyBlockEnd(reply.ErrorClass, reply.ReturnCode);
+        if (end == BlockEnd.Error)
+            throw reply.ToException("Opening a procedure result set");
+
+        result.Columns.Clear();
+        result.Rows.Clear();
+        result.NullIndicators.Clear();
+        result.RowSize = 0;
+        QueryExecutor.ParseFormatAndResults(reply.Bytes, result);
+        result.IsLastBlock = end != BlockEnd.More;
+        result.CursorClosedByServer = end == BlockEnd.LastAndCursorClosed;
+        _liveRpbs[result.RpbId] = result.CursorClosedByServer ? null : result.CursorName;
+    }
+
+    /// <summary>
+    /// Moves a procedure's reader to its next result set: closes the current one's cursor
+    /// keeping the rest (reuse indicator 0xF2, as JTOpen's getMoreResults does) and opens
+    /// the next into <paramref name="result"/>.
+    /// </summary>
+    internal async Task NextResultSetAsync(QueryResult result, CancellationToken cancellationToken)
+    {
+        if (!result.CursorClosedByServer && result.CursorName != null)
+            await CloseCursorAsync(result.CursorName, result.RpbId, CursorReuse.ResultSet, cancellationToken).ConfigureAwait(false);
+        await OpenResultSetAsync(result, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -846,7 +1001,7 @@ public class HostServerConnectionManager : HostServerSessionBase
     {
         WriteHostServerEnvelope(buffer, DatabaseServerId, 40, templateLength: 20, DeleteRpbRequestId, correlation: 1);
         var span = buffer.Span;
-        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(20, 4), 0x80000000); // ORS: RETURN_DATA
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(20, 4), 0);          // ORS: none, so no reply
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice(24, 4), 0);
         BinaryPrimitives.WriteUInt16BigEndian(span.Slice(28, 2), 1);
         BinaryPrimitives.WriteUInt16BigEndian(span.Slice(30, 2), 1);
@@ -859,34 +1014,41 @@ public class HostServerConnectionManager : HostServerSessionBase
     /// <summary>
     /// Deletes a Request Parameter Block and the prepared statement it holds, as JTOpen
     /// does when a statement is closed. Without this every statement left an RPB behind in
-    /// the server job for the life of the (pooled) connection.
-    /// A failure is logged, not thrown: the statement's own outcome matters more.
+    /// the server job for the life of the (pooled) connection. It asks for no reply, so it
+    /// costs no round trip.
     /// </summary>
     public async Task DeleteRpbAsync(int rpbId, CancellationToken cancellationToken = default)
     {
         byte[] packet = new byte[40];
         WriteDeleteRpb(packet, rpbId);
-        var reply = await ExchangeAsync(packet, "Delete RPB", cancellationToken).ConfigureAwait(false);
+        await SendWithoutReplyAsync(packet, cancellationToken).ConfigureAwait(false);
         _liveRpbs.Remove(rpbId);
-        if (reply.IsError)
-            Db2Logger.Warn($"[{nameof(HostServerConnectionManager)}] Delete RPB {rpbId} failed: class={reply.ErrorClass}, rc={reply.ReturnCode}");
+    }
+
+    /// <summary>What becomes of a statement once its cursor closes (reuse indicator, 0x3810).</summary>
+    public enum CursorReuse : byte
+    {
+        /// <summary>The statement is finished with: its RPB is about to be deleted.</summary>
+        No = 0xF0,
+        /// <summary>The statement stays prepared to run again.</summary>
+        Yes = 0xF1,
+        /// <summary>The procedure's next result set is about to be opened.</summary>
+        ResultSet = 0xF2,
     }
 
     /// <summary>
     /// Closes the cursor <paramref name="cursorName"/> held by RPB <paramref name="rpbId"/>.
     /// Necessary because leaving cursors open will quickly leak resources on the IBM i side.
+    /// Like JTOpen (JDCursor.close) it asks for no reply.
     /// </summary>
-    public async Task CloseCursorAsync(string cursorName, int rpbId, CancellationToken cancellationToken = default)
+    public async Task CloseCursorAsync(string cursorName, int rpbId, CursorReuse reuse = CursorReuse.No, CancellationToken cancellationToken = default)
     {
-        var request = new DbRequest(0x180A, DbRequest.Ors.ReturnData, rpbId).AddName(0x380B, cursorName);
-        var reply = await ExchangeAsync(request.ToArray(), "cursor close", cancellationToken).ConfigureAwait(false);
+        var request = new DbRequest(0x180A, DbRequest.Ors.None, rpbId)
+            .AddName(0x380B, cursorName)
+            .AddByte(0x3810, (byte)reuse);
+        await SendWithoutReplyAsync(request.ToArray(), cancellationToken).ConfigureAwait(false);
         if (_liveRpbs.ContainsKey(rpbId))
             _liveRpbs[rpbId] = null;
-        if (reply.IsError && reply.ReturnCode == -501)
-            // A commit (auto-commit after another statement) already closed it on the server.
-            Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Cursor {cursorName} was already closed on the server.");
-        else if (reply.IsError)
-            Db2Logger.Warn($"[{nameof(HostServerConnectionManager)}] Close cursor {cursorName} failed: class={reply.ErrorClass}, rc={reply.ReturnCode}");
     }
 
     /// <summary>

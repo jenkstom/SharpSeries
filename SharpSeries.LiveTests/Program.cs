@@ -354,6 +354,124 @@ Add("package", "prepares statements into an SQL package (extended dynamic)", () 
     TryExec(check, $"CALL QSYS2.QCMDEXC('DLTSQLPKG SQLPKG({lib}/SSLT*)')");
 });
 
+Add("nested", "updates rows one by one while a reader over them stays open", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_N");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_N (ID INT NOT NULL, DONE INT NOT NULL DEFAULT 0, PAD CHAR(2000) NOT NULL DEFAULT '')");
+    // About 2 KB a row, so the reader needs several fetch blocks.
+    Exec(c, $"INSERT INTO {lib}.SSLT_N (ID) SELECT ORDINAL_POSITION FROM QSYS2.SYSCOLUMNS WHERE TABLE_SCHEMA = 'QSYS2' AND TABLE_NAME = 'SYSCOLUMNS' UNION ALL SELECT 1000 + ROW_NUMBER() OVER () FROM QSYS2.SYSCOLUMNS FETCH FIRST 600 ROWS ONLY");
+    int total = Convert.ToInt32(Scalar(c, $"SELECT COUNT(*) FROM {lib}.SSLT_N"));
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = $"SELECT ID FROM {lib}.SSLT_N";
+    using var r = cmd.ExecuteReader();
+    int seen = 0;
+    while (r.Read())
+    {
+        Exec(c, $"UPDATE {lib}.SSLT_N SET DONE = 1 WHERE ID = ?", r.GetInt32(0));
+        seen++;
+    }
+    Equal(total, seen, "rows read while updating");
+    Equal(total, Convert.ToInt32(Scalar(c, $"SELECT COUNT(*) FROM {lib}.SSLT_N WHERE DONE = 1")), "rows updated");
+    TryExec(c, $"DROP TABLE {lib}.SSLT_N");
+});
+
+Add("autocommit", "keeps each statement outside a transaction without a COMMIT", () =>
+{
+    using var c = Open();
+    using var other = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_A");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_A (ID INT)");
+    Exec(c, $"INSERT INTO {lib}.SSLT_A VALUES (1)");
+    Equal(1, Convert.ToInt32(Scalar(other, $"SELECT COUNT(*) FROM {lib}.SSLT_A")), "row seen from another connection");
+    using (var tx = c.BeginTransaction()) { }
+    Exec(c, $"INSERT INTO {lib}.SSLT_A VALUES (2)");
+    Equal(2, Convert.ToInt32(Scalar(other, $"SELECT COUNT(*) FROM {lib}.SSLT_A")), "row after a rolled-back transaction seen from another connection");
+    TryExec(c, $"DROP TABLE {lib}.SSLT_A");
+});
+
+Add("resultsets", "reads every result set of a procedure, then its OUT parameter", () =>
+{
+    using var c = Open();
+    Exec(c, $@"CREATE OR REPLACE PROCEDURE {lib}.SSLT_RS (IN N INT, OUT TOTAL INT)
+               LANGUAGE SQL DYNAMIC RESULT SETS 2
+               BEGIN
+                 DECLARE C1 CURSOR WITH RETURN FOR
+                   SELECT ORDINAL_POSITION AS POS FROM QSYS2.SYSCOLUMNS
+                   WHERE TABLE_SCHEMA = 'QSYS2' AND TABLE_NAME = 'SYSCOLUMNS' AND ORDINAL_POSITION <= N ORDER BY 1;
+                 DECLARE C2 CURSOR WITH RETURN FOR VALUES ('a', N), ('b', N + 1);
+                 SET TOTAL = N * 10;
+                 OPEN C1; OPEN C2;
+               END");
+    using var cmd = c.CreateCommand();
+    cmd.CommandText = $"CALL {lib}.SSLT_RS(?, ?)";
+    var n = new Db2Parameter { Value = 3 };
+    var total = new Db2Parameter { Direction = ParameterDirection.Output, DbType = DbType.Int32 };
+    cmd.Parameters.Add(n); cmd.Parameters.Add(total);
+    for (int pass = 1; pass <= 2; pass++)
+    {
+        using (var r = cmd.ExecuteReader())
+        {
+            Equal("POS", r.GetName(0), $"pass {pass}: first result set's column");
+            var first = new List<int>();
+            while (r.Read()) first.Add(Convert.ToInt32(r.GetValue(0)));
+            Equal("1,2,3", string.Join(",", first), $"pass {pass}: first result set");
+            Check(r.NextResult(), $"pass {pass}: a second result set");
+            Equal(2, r.FieldCount, $"pass {pass}: second result set's columns");
+            var second = new List<string>();
+            while (r.Read()) second.Add($"{r.GetString(0)}{r.GetInt32(1)}");
+            Equal("a3,b4", string.Join(",", second), $"pass {pass}: second result set");
+            Check(!r.NextResult(), $"pass {pass}: no third result set");
+        }
+        Equal(30, Convert.ToInt32(total.Value), $"pass {pass}: OUT TOTAL");
+        Equal(1, Convert.ToInt32(Scalar(c, "VALUES 1")), $"pass {pass}: the session still works");
+        cmd.Prepare();   // the second pass runs the prepared CALL
+    }
+
+    // Leaving result sets unread still releases them.
+    using (var r = cmd.ExecuteReader()) Check(r.Read(), "a row before closing early");
+    Equal(1, Convert.ToInt32(Scalar(c, "VALUES 1")), "the session still works after closing early");
+});
+
+Add("prepared", "runs a prepared statement many times without preparing again", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP TABLE {lib}.SSLT_PR");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_PR (ID INT, NAME VARCHAR(20))");
+    using (var ins = c.CreateCommand())
+    {
+        ins.CommandText = $"INSERT INTO {lib}.SSLT_PR VALUES (?, ?)";
+        var id = new Db2Parameter { DbType = DbType.Int32 };
+        var name = new Db2Parameter { DbType = DbType.String, Size = 20 };
+        ins.Parameters.Add(id); ins.Parameters.Add(name);
+        ins.Prepare();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 1; i <= 200; i++) { id.Value = i; name.Value = $"n{i}"; ins.ExecuteNonQuery(); }
+        Console.WriteLine($"    200 prepared inserts: {sw.ElapsedMilliseconds} ms");
+    }
+    using var sel = c.CreateCommand();
+    sel.CommandText = $"SELECT NAME FROM {lib}.SSLT_PR WHERE ID = ?";
+    var key = new Db2Parameter { DbType = DbType.Int32 };
+    sel.Parameters.Add(key);
+    sel.Prepare();
+    for (int i = 1; i <= 200; i += 50)
+    {
+        key.Value = i;
+        using var r = sel.ExecuteReader();
+        Check(r.Read(), $"row {i}");
+        Equal($"n{i}", r.GetString(0), $"row {i}'s name");
+    }
+    // While a reader of the prepared query is open, running it again uses a statement of its own.
+    key.Value = 1;
+    using (var outer = sel.ExecuteReader())
+    {
+        Check(outer.Read(), "outer reader");
+        key.Value = 51;
+        Equal("n51", sel.ExecuteScalar() as string, "same command while its reader is open");
+    }
+    TryExec(c, $"DROP TABLE {lib}.SSLT_PR");
+});
+
 Add("tls", "connects over TLS (needs a certificate assigned to the host servers)", () =>
 {
     try
@@ -430,7 +548,7 @@ foreach (var (name, about, run) in checks.Where(c => argList.Count == 0 || argLi
 
 using (var c = Open())
 {
-    foreach (var obj in new[] { "TABLE SSLT_P", "TABLE SSLT_LOB", "TABLE SSLT_K", "TABLE SSLT_RO", "FUNCTION SSLT_WRITE", "FUNCTION SSLT_WRITEN", "PROCEDURE SSLT_PROC" })
+    foreach (var obj in new[] { "TABLE SSLT_P", "TABLE SSLT_LOB", "TABLE SSLT_K", "TABLE SSLT_RO", "FUNCTION SSLT_WRITE", "FUNCTION SSLT_WRITEN", "PROCEDURE SSLT_PROC", "PROCEDURE SSLT_RS", "TABLE SSLT_PR", "TABLE SSLT_N", "TABLE SSLT_A" })
     {
         var parts = obj.Split(' ');
         TryExec(c, $"DROP {parts[0]} {lib}.{parts[1]}");

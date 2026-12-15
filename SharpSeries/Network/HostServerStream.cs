@@ -13,7 +13,10 @@ public class HostServerStream : IDisposable
 
     public HostServerStream()
     {
-        _client = new TcpClient();
+        // Requests that ask for no reply (Create RPB, Close cursor, Delete RPB) are followed
+        // at once by the next request: without NoDelay, Nagle's algorithm would hold that
+        // one back until the server's delayed ACK, adding tens of milliseconds to it.
+        _client = new TcpClient { NoDelay = true };
         _stream = Stream.Null;
     }
 

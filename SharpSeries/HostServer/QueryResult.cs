@@ -22,6 +22,47 @@ namespace SharpSeries.HostServer
 
         /// <summary>The parameter markers as the server described them (0x3813), if asked for.</summary>
         public List<ColumnDef>? ParameterFormats;
+
+        /// <summary>
+        /// True when the RPB belongs to a prepared command and outlives this cursor: closing
+        /// the reader closes the cursor but leaves the statement on the server.
+        /// </summary>
+        public bool StatementKept;
+    }
+
+    /// <summary>
+    /// A statement prepared on the server and kept in its own RPB, so that it runs again
+    /// with a single Execute or Open request (<c>Db2Command.Prepare</c>).
+    /// </summary>
+    internal sealed class ServerStatement
+    {
+        public ServerStatement(HostServerConnectionManager session, int rpbId, string sql, short statementType)
+        {
+            Session = session;
+            LeaseGeneration = session.LeaseGeneration;
+            RpbId = rpbId;
+            Sql = sql;
+            StatementType = statementType;
+        }
+
+        /// <summary>The session that holds the RPB.</summary>
+        public HostServerConnectionManager Session { get; }
+
+        /// <summary>The lease of the session it was prepared under; another lease never sees it.</summary>
+        public int LeaseGeneration { get; }
+
+        public int RpbId { get; }
+        public string Sql { get; }
+        public short StatementType { get; }
+        public string StatementName => $"S{RpbId:D6}";
+        public string CursorName => $"C{RpbId:D6}";
+
+        /// <summary>The result columns and row size, for a query.</summary>
+        public List<ColumnDef> Columns { get; } = new();
+        public int RowSize { get; set; }
+
+        /// <summary>The parameter markers as the server described them.</summary>
+        public List<ColumnDef>? ParameterFormats { get; set; }
     }
 
     /// <summary>An SQL package (*SQLPKG) the server keeps prepared statements in.</summary>

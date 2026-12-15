@@ -52,7 +52,7 @@ public class DatabaseRequestGoldenTests
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
             new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
             new byte[] { 0x00, 0x14, 0x1D, 0x02 },   // template length 20, ReqRep ID: delete RPB
-            new byte[] { 0x80, 0x00, 0x00, 0x00 },   // ORS: return data
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // ORS: nothing, so the server sends no reply
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // reserved
             new byte[] { 0x00, 0x01, 0x00, 0x01 },   // return / fill ORS handles
             new byte[] { 0x00, 0x00, 0x00, 0x09 },   // based-on ORS handle, RPB handle
@@ -210,9 +210,9 @@ public class DatabaseRequestGoldenTests
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // CS instance
             new byte[] { 0x00, 0x00, 0x00, 0x01 },   // correlation
             new byte[] { 0x00, 0x14, 0x1D, 0x00 },   // template length 20, ReqRep ID: create RPB
-            new byte[] { 0xE0, 0x00, 0x00, 0x00 },   // ORS: return data, message ID, first-level text
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // ORS: nothing, so no reply (as JTOpen's syncRPB)
             new byte[] { 0x00, 0x00, 0x00, 0x00 },   // reserved
-            new byte[] { 0x00, 0x01, 0x00, 0x01 },   // return / fill ORS handles
+            new byte[] { 0x00, 0x00, 0x00, 0x00 },   // return / fill ORS handles: none, no reply
             new byte[] { 0x00, 0x00, 0x00, 0x03 },   // based-on ORS handle, RPB handle
             new byte[] { 0x00, 0x00, 0x00, 0x02 },   // descriptor handle, parameter count 2
             Name(0x3806, "S000003"),

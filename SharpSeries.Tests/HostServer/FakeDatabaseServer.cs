@@ -24,6 +24,12 @@ internal sealed class FakeDatabaseServer : IDisposable
     /// <summary>Blocks of rows returned by the open request, then by each fetch, in order.</summary>
     public Queue<RowBlock> Blocks { get; } = new();
 
+    /// <summary>
+    /// How many result sets a CALL reports (SQLERRD(2) of its SQLCA). Each is opened with
+    /// Open, Describe and Fetch, which then answers with the next of <see cref="Blocks"/>.
+    /// </summary>
+    public int CallResultSets { get; set; }
+
     /// <summary>When set, the next reply carries this ReqRep ID instead of 0x2800.</summary>
     public ushort? NextReplyIdOverride { get; set; }
 
@@ -41,10 +47,27 @@ internal sealed class FakeDatabaseServer : IDisposable
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
-    /// <summary>Snapshot of the requests received so far.</summary>
+    /// <summary>
+    /// Snapshot of the requests received so far. Requests sent without asking for a reply
+    /// (closing a cursor, deleting an RPB) may still be on their way when the client call
+    /// returns, so this first waits until no request has arrived for a moment.
+    /// </summary>
     public List<byte[]> Requests
     {
-        get { lock (_gate) return _requests.ToList(); }
+        get
+        {
+            int seen = -1;
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < deadline)
+            {
+                int count;
+                lock (_gate) count = _requests.Count;
+                if (count == seen) break;
+                seen = count;
+                Thread.Sleep(30);
+            }
+            lock (_gate) return _requests.ToList();
+        }
     }
 
     /// <summary>ReqRep IDs of the requests received so far.</summary>
@@ -168,17 +191,22 @@ internal sealed class FakeDatabaseServer : IDisposable
     private byte[]? Respond(byte[] request)
     {
         ushort id = BinaryPrimitives.ReadUInt16BigEndian(request.AsSpan(18, 2));
+        // Like the real server, a request whose ORS bitmap asks for nothing gets no reply:
+        // Create RPB, Delete RPB, Close cursor and Change Descriptor are sent that way.
+        if (request.Length >= 24 && BinaryPrimitives.ReadUInt32BigEndian(request.AsSpan(20, 4)) == 0)
+            return null;
         switch (id)
         {
             case 0x180D: // Prepare and execute
                 string sql = ReadExtendedSqlText(request);
-                return sql.Contains("FAIL") ? Reply(2, -204) : Reply(0, 0);
+                if (sql.Contains("FAIL")) return Reply(2, -204);
+                return sql.StartsWith("CALL") ? Reply(0, 0, SqlCaBlock(CallResultSets)) : Reply(0, 0);
 
             case 0x1E00: // Change descriptor: sent without asking for a reply
                 return null;
 
             case 0x1805: // Execute a prepared statement
-                return Reply(0, 0);
+                return Reply(0, 0, SqlCaBlock(CallResultSets));
 
             case 0x1803: // Prepare and describe: one INTEGER column
                 return ReadExtendedSqlText(request).Contains("FAIL") ? Reply(2, -204) : Reply(0, 0, FormatBlock());
@@ -186,7 +214,11 @@ internal sealed class FakeDatabaseServer : IDisposable
             case 0x180E: // Open, describe, fetch
             case 0x180B: // Fetch
                 var block = Blocks.Count > 0 ? Blocks.Dequeue() : new RowBlock(Array.Empty<int>(), 1, 100);
-                return Reply(block.ErrorClass, block.ReturnCode, ResultDataBlock(block.Values));
+                // A procedure's result set was never prepared: its open asks for the format.
+                bool wantsFormat = (BinaryPrimitives.ReadUInt32BigEndian(request.AsSpan(20, 4)) & 0x08000000) != 0;
+                return wantsFormat
+                    ? Reply(block.ErrorClass, block.ReturnCode, FormatBlock(), ResultDataBlock(block.Values))
+                    : Reply(block.ErrorClass, block.ReturnCode, ResultDataBlock(block.Values));
 
             default: // Create RPB, commit, rollback, close cursor, ...
                 return Reply(0, 0);
@@ -208,6 +240,17 @@ internal sealed class FakeDatabaseServer : IDisposable
             offset += block.Length;
         }
         return reply;
+    }
+
+    /// <summary>0x3807 SQLCA reporting success and, in SQLERRD(2), a count of result sets.</summary>
+    private static byte[] SqlCaBlock(int resultSets)
+    {
+        byte[] block = new byte[6 + 136];
+        BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(0, 4), block.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(4, 2), 0x3807);
+        BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(6 + 100, 4), resultSets);
+        CcsidConverter.GetBytes(37, "00000").CopyTo(block, 6 + 131);
+        return block;
     }
 
     /// <summary>0x3805 original data format: one nullable INTEGER column named "N".</summary>
