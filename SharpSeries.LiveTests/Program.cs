@@ -2,9 +2,11 @@
 using System.Data;
 using System.Data.Common;
 using System.Numerics;
+using SharpSeries.Commands;
 using SharpSeries.Data;
 using SharpSeries.DataQueues;
 using SharpSeries.Logging;
+using SharpSeries.SystemApi;
 using SharpSeries.Types;
 
 var argList = args.ToList();
@@ -822,6 +824,139 @@ Add("dtaq", "writes and reads a data queue", () =>
         using var c = Open();
         TryExec(c, $"CALL QSYS2.QCMDEXC('DLTDTAQ DTAQ({lib}/SSLTDQ)')");
     }
+});
+
+// Opens a remote command connection; skips the check if the server drops it at connect.
+CommandConnection OpenCommands()
+{
+    var cmd = new CommandConnection(Cs("Pooling=false"));
+    try { cmd.Open(); }
+    catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+    {
+        cmd.Dispose();
+        throw new Skip($"the remote command server dropped the connection: {ex.Message}");
+    }
+    return cmd;
+}
+
+Add("rmtcmd", "runs CL commands and reports the messages of one that fails", () =>
+{
+    using var cmd = OpenCommands();
+    try
+    {
+        cmd.RunCommand($"DLTDTAARA DTAARA({lib}/SSLTRC)");
+        var created = cmd.RunCommand($"CRTDTAARA DTAARA({lib}/SSLTRC) TYPE(*CHAR) LEN(20) VALUE('one')");
+        Check(created.Success, $"CRTDTAARA succeeds: {string.Join(" | ", created.Messages)}");
+        var changed = cmd.RunCommand($"CHGDTAARA DTAARA({lib}/SSLTRC) VALUE('two')");
+        Check(changed.Success, $"CHGDTAARA succeeds: {string.Join(" | ", changed.Messages)}");
+        using (var c = Open())
+            Equal("two", (Scalar(c, "SELECT DATA_AREA_VALUE FROM QSYS2.DATA_AREA_INFO WHERE DATA_AREA_LIBRARY = ? AND DATA_AREA_NAME = 'SSLTRC'", lib) as string)?.TrimEnd(), "data area value");
+
+        var failed = cmd.RunCommand($"CHKOBJ OBJ({lib}/SSLTNONE) OBJTYPE(*DTAARA)");
+        Check(!failed.Success, "CHKOBJ of a missing object fails");
+        var notFound = failed.Messages.FirstOrDefault(m => m.Id == "CPF9801");
+        Check(notFound != null, $"CPF9801 returned (got {string.Join(", ", failed.Messages.Select(m => m.Id))})");
+        Check(notFound!.Text.Contains("SSLTNONE"), $"message text names the object: {notFound.Text}");
+        Check(notFound.Type == HostMessageType.Escape && notFound.Severity >= 30, $"escape message, severity {notFound.Severity}");
+        if (cmd.DataStreamLevel >= 10) Check(!string.IsNullOrEmpty(notFound.SecondLevelText), "second-level text returned");
+        Console.WriteLine($"    data stream level {cmd.DataStreamLevel}, job CCSID {cmd.JobCcsid}; {notFound}");
+
+        cmd.ThrowOnFailure = true;
+        try { cmd.RunCommand("SSLTNOSUCHCMD"); throw new CheckFailed("an unknown command throws"); }
+        catch (CommandException ex) { Check(ex.Messages.Count > 0, $"exception carries messages ({ex.Message})"); }
+        cmd.ThrowOnFailure = false;
+
+        Check(cmd.RunCommand($"DLTDTAARA DTAARA({lib}/SSLTRC)").Success, "DLTDTAARA succeeds");
+    }
+    finally
+    {
+        cmd.ThrowOnFailure = false;
+        cmd.RunCommand($"DLTDTAARA DTAARA({lib}/SSLTRC)");
+    }
+});
+
+Add("pgmcall", "calls QWCRSVAL and QUSRJOBI and reads their output", () =>
+{
+    using var cmd = OpenCommands();
+    int ccsid = cmd.JobCcsid;
+
+    var sv = cmd.CallProgram("QSYS", "QWCRSVAL",
+    [
+        ProgramParameter.Output(200),
+        ProgramParameter.Input(HostData.Int32(200)),
+        ProgramParameter.Input(HostData.Int32(1)),
+        ProgramParameter.Input(HostData.Text("QCCSID", 10, ccsid)),
+        ProgramParameter.Input(new byte[4]),
+    ]);
+    Check(sv.Success, $"QWCRSVAL succeeds: {string.Join(" | ", sv.Messages)}");
+    byte[] r = sv.GetOutput(0);
+    Equal(1, HostData.ReadInt32(r, 0), "values returned");
+    int at = HostData.ReadInt32(r, 4);
+    Equal("QCCSID", HostData.ReadText(r, at, 10, ccsid), "system value name");
+    Equal("B", HostData.ReadText(r, at + 10, 1, ccsid), "binary value");
+    int qccsid = HostData.ReadInt32(r, at + 16);
+    Check(qccsid > 0, $"QCCSID is {qccsid}");
+
+    var job = cmd.CallProgram("QSYS", "QUSRJOBI",
+    [
+        ProgramParameter.Output(86),
+        ProgramParameter.Input(HostData.Int32(86)),
+        ProgramParameter.Input(HostData.Text("JOBI0100", 8, ccsid)),
+        ProgramParameter.Input(HostData.Text("*", 26, ccsid)),
+        ProgramParameter.Input(HostData.Text("", 16, ccsid)),
+        ProgramParameter.InputOutput(new byte[8], 8),
+    ]);
+    Check(job.Success, $"QUSRJOBI succeeds: {string.Join(" | ", job.Messages)}");
+    Equal("QZRCSRVS", HostData.ReadText(job.GetOutput(0), 8, 10, ccsid), "server job name");
+    Console.WriteLine($"    QCCSID {qccsid}; job {HostData.ReadText(job.GetOutput(0), 28, 6, ccsid)}/{HostData.ReadText(job.GetOutput(0), 18, 10, ccsid)}/QZRCSRVS");
+
+    var missing = cmd.CallProgram(lib, "SSLTNOPGM", [ProgramParameter.Output(4)]);
+    Check(!missing.Success, "calling a missing program fails");
+    Check(missing.Messages.Count > 0, "the failure carries messages");
+    Console.WriteLine($"    missing program: return code 0x{missing.ReturnCode:X4}, {string.Join(" | ", missing.Messages)}");
+});
+
+Add("sysapi", "reads system values and the job, uses a user space and the user's message queue", () =>
+{
+    using var cmd = OpenCommands();
+    var values = SystemValues.GetAsync(cmd, ["QDATE", "QCCSID", "QMODEL"]).GetAwaiter().GetResult();
+    Check(values[0].IsCharacter && values[0].Text!.Length == 6 && values[0].Text!.All(char.IsAsciiDigit), $"QDATE is 6 digits: {values[0]}");
+    Check(!values[1].IsCharacter && values[1].Integer > 0, $"QCCSID is a positive integer: {values[1]}");
+    Check(values[2].Text?.Length > 0, $"QMODEL is set: {values[2]}");
+
+    var job = JobInfo.GetCurrentAsync(cmd).GetAwaiter().GetResult();
+    Equal("QZRCSRVS", job.Name, "current job name");
+    Check(job.Number.Length == 6, $"job number: {job.Number}");
+    Console.WriteLine($"    QDATE {values[0]}, QCCSID {values[1]}, QMODEL {values[2]}; job {job}, status {job.Status}");
+
+    var space = new UserSpace(cmd, lib, "SSLTUS");
+    try
+    {
+        space.CreateAsync(1024, replace: true, text: "SharpSeries live test").GetAwaiter().GetResult();
+        space.WriteTextAsync(100, "hello user space").GetAwaiter().GetResult();
+        Equal("hello user space", space.ReadTextAsync(100, 16).GetAwaiter().GetResult(), "user space text read back");
+        Check(space.ReadAsync(0, 8).GetAwaiter().GetResult().All(b => b == 0), "untouched bytes are the initial value");
+        space.WriteAsync(1020, [1, 2, 3, 4]).GetAwaiter().GetResult();
+        Equal("01020304", Convert.ToHexString(space.ReadAsync(1020, 4).GetAwaiter().GetResult()), "bytes at the end");
+        space.DeleteAsync().GetAwaiter().GetResult();
+        try { space.ReadAsync(0, 1).GetAwaiter().GetResult(); throw new CheckFailed("reading a deleted user space throws"); }
+        catch (CommandException ex) { Check(ex.MessageId != null, $"deleted user space: {ex.Message}"); }
+    }
+    finally
+    {
+        cmd.RunCommand($"DLTUSRSPC USRSPC({lib}/SSLTUS)");
+    }
+
+    var queue = MessageQueue.ForCurrentUser(cmd);
+    string text = $"SSLT live test {Guid.NewGuid():N}";
+    queue.SendInformationalAsync(text).GetAwaiter().GetResult();
+    var last = queue.ReceiveAsync(MessageSelection.Last, action: ReceiveAction.Same).GetAwaiter().GetResult();
+    Check(last != null, "a message is on the queue");
+    Equal(text, last!.Text, "last message text");
+    Equal(HostMessageType.Informational, last.Type, "message type");
+    var removed = queue.ReceiveAsync(MessageSelection.Any, last.Key, ReceiveAction.Remove).GetAwaiter().GetResult();
+    Equal(text, removed?.Text, "message received again by key and removed");
+    Console.WriteLine($"    message key {Convert.ToHexString(last.Key)} from {last.SendingJob} at {last.SentAt}");
 });
 
 // ---------------------------------------------------------------------------
