@@ -67,6 +67,59 @@ public sealed class Db2Transaction : DbTransaction
         }
     }
 
+    /// <summary>Commits the transaction without blocking a thread on the reply.</summary>
+    public override async Task CommitAsync(CancellationToken cancellationToken = default)
+    {
+        var manager = ActiveManager();
+        await manager.CommitTransactionAsync(cancellationToken).ConfigureAwait(false);
+        Complete();
+    }
+
+    /// <summary>Rolls the transaction back without blocking a thread on the reply.</summary>
+    public override async Task RollbackAsync(CancellationToken cancellationToken = default)
+    {
+        var manager = ActiveManager();
+        try { await manager.RollbackTransactionAsync(cancellationToken).ConfigureAwait(false); }
+        finally { Complete(); }
+    }
+
+    /// <summary>Savepoints are supported.</summary>
+    public override bool SupportsSavepoints => true;
+
+    /// <summary>
+    /// Sets a savepoint (<c>SAVEPOINT name ON ROLLBACK RETAIN CURSORS</c>): a later
+    /// <see cref="Rollback(string)"/> undoes only the work done after it. Setting a
+    /// savepoint again with the same name moves it.
+    /// </summary>
+    public override void Save(string savepointName)
+        => RunSavepoint($"SAVEPOINT {SavepointName(savepointName)} ON ROLLBACK RETAIN CURSORS");
+
+    /// <summary>Undoes the work done since the savepoint (<c>ROLLBACK TO SAVEPOINT</c>); the transaction stays active.</summary>
+    public override void Rollback(string savepointName)
+        => RunSavepoint($"ROLLBACK TO SAVEPOINT {SavepointName(savepointName)}");
+
+    /// <summary>Releases the savepoint (<c>RELEASE SAVEPOINT</c>), keeping the work done since it.</summary>
+    public override void Release(string savepointName)
+        => RunSavepoint($"RELEASE SAVEPOINT {SavepointName(savepointName)}");
+
+    private void RunSavepoint(string sql)
+    {
+        ActiveManager();
+        using var command = _connection.CreateCommand();
+        command.Transaction = this;
+        command.CommandText = sql;
+        command.ExecuteNonQuery();
+    }
+
+    // An ordinary identifier is used as is (the server upper-cases it); anything else is delimited.
+    internal static string SavepointName(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (name.Length <= 128 && System.Text.RegularExpressions.Regex.IsMatch(name, "^[A-Za-z_#@$][A-Za-z0-9_#@$]*$"))
+            return name;
+        return "\"" + name.Replace("\"", "\"\"") + "\"";
+    }
+
     /// <summary>
     /// Rolls back the transaction if it was neither committed nor rolled back.
     /// </summary>

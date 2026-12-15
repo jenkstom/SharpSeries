@@ -38,6 +38,12 @@ public sealed record ConnectOptions(bool SystemNaming = false, string? DefaultSc
     /// <summary>The multi-factor authentication code sent at sign-on when the server asks; null for none.</summary>
     public string? AdditionalAuthenticationFactor { get; init; }
 
+    /// <summary>Ask the server to RLE-compress its replies (JTOpen's "data compression").</summary>
+    public bool DataCompression { get; init; } = true;
+
+    /// <summary>Seconds of idleness before TCP keep-alive probes start; 0 leaves keep-alive off.</summary>
+    public int KeepAliveSeconds { get; init; }
+
     /// <summary>Libraries added to the server job's library list at connect; null for none.</summary>
     public LibraryList? Libraries { get; init; }
 }

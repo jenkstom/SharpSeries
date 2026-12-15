@@ -39,6 +39,12 @@ internal sealed class FakeDatabaseServer : IDisposable
     /// <summary>Columns described by the prepare reply: one INTEGER column named "N".</summary>
     public const int RowSize = 4;
 
+    /// <summary>Answers a request before the built-in rules; null falls through to them.</summary>
+    public Func<byte[], byte[]?>? Responder { get; set; }
+
+    /// <summary>RLE-compress every reply to a request that asks for it (ORS bit 0x00040000).</summary>
+    public bool CompressReplies { get; set; }
+
     public FakeDatabaseServer()
     {
         _listener.Start();
@@ -152,6 +158,8 @@ internal sealed class FakeDatabaseServer : IDisposable
 
                 lock (_gate) _requests.Add(packet);
                 byte[]? reply = Respond(packet);
+                if (reply != null && CompressReplies && (packet[21] & 0x04) != 0)
+                    reply = Compress(reply);
                 if (reply == null) continue; // a request the server does not answer
                 if (NextReplyIdOverride is ushort replyId)
                 {
@@ -188,8 +196,33 @@ internal sealed class FakeDatabaseServer : IDisposable
         return true;
     }
 
+    /// <summary>Compresses a reply the way the server does: header, LL, CP 0x3832, length, RLE data.</summary>
+    public static byte[] Compress(byte[] reply)
+    {
+        byte[] rle = RleCompression.Compress(reply.AsSpan(40));
+        byte[] packet = new byte[50 + rle.Length];
+        reply.AsSpan(0, 40).CopyTo(packet);
+        BinaryPrimitives.WriteInt32BigEndian(packet, packet.Length);
+        packet[24] |= 0x80;
+        BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(40, 4), rle.Length + 10);
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(44, 2), RleCompression.CodePoint);
+        BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(46, 4), reply.Length - 40);
+        rle.CopyTo(packet, 50);
+        return packet;
+    }
+
+    /// <summary>0x3807 SQLCA carrying <paramref name="sqlCode"/> and <paramref name="sqlState"/>.</summary>
+    public static byte[] SqlCaBlock(int sqlCode, string sqlState)
+    {
+        byte[] block = SqlCaBlock(0);
+        BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(6 + 12, 4), sqlCode);
+        CcsidConverter.GetBytes(37, sqlState).CopyTo(block, 6 + 131);
+        return block;
+    }
+
     private byte[]? Respond(byte[] request)
     {
+        if (Responder?.Invoke(request) is { } custom) return custom;
         ushort id = BinaryPrimitives.ReadUInt16BigEndian(request.AsSpan(18, 2));
         // Like the real server, a request whose ORS bitmap asks for nothing gets no reply:
         // Create RPB, Delete RPB, Close cursor and Change Descriptor are sent that way.

@@ -151,6 +151,8 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
                 ReadOnly = ReadOnly,
                 Tls = TlsOptions,
                 AdditionalAuthenticationFactor = AdditionalAuthenticationFactor.Length > 0 ? AdditionalAuthenticationFactor : null,
+                KeepAliveSeconds = KeepAlive,
+                DataCompression = DataCompression,
                 Package = SqlPackage,
                 PackageCriteriaSelect = string.Equals(PackageCriteria.Trim(), "select", StringComparison.OrdinalIgnoreCase),
             };
@@ -355,7 +357,69 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
 
     /// <summary>The pool limits this connection string asks for.</summary>
     internal SharpSeries.Pool.PoolOptions PoolOptions => new(
-        MaxPoolSize,
+        Math.Max(MaxPoolSize, MinPoolSize),
         ConnectionTimeout == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(ConnectionTimeout),
-        SharpSeries.Pool.PoolOptions.Default.IdleTimeout);
+        TimeSpan.FromSeconds(ConnectionIdleTimeout))
+    {
+        MinPoolSize = MinPoolSize,
+        ConnectionLifetime = TimeSpan.FromSeconds(ConnectionLifetime),
+    };
+
+    /// <summary>
+    /// Ask the server to compress its replies with run-length encoding (default true, as
+    /// JTOpen's "data compression"): rows padded with blanks or zeros shrink a lot on a slow
+    /// link. Key: <c>Data Compression</c>.
+    /// </summary>
+    public bool DataCompression
+    {
+        get => !TryGetValue("Data Compression", out var v) || !bool.TryParse(v?.ToString(), out var b) || b;
+        set => this["Data Compression"] = value;
+    }
+
+    /// <summary>
+    /// Sessions the pool keeps signed on even when idle (default 0). After the first Open,
+    /// the pool signs on the rest in the background. Key: <c>Min Pool Size</c>.
+    /// </summary>
+    public int MinPoolSize
+    {
+        get => TryGetValue("Min Pool Size", out var v) && int.TryParse(v?.ToString(), out var n) && n > 0 ? n : 0;
+        set => this["Min Pool Size"] = value;
+    }
+
+    /// <summary>
+    /// Seconds a session may live before the pool closes it instead of reusing it; 0 (the
+    /// default) for no limit. Key: <c>Connection Lifetime</c> (or <c>Load Balance Timeout</c>).
+    /// </summary>
+    public int ConnectionLifetime
+    {
+        get => (TryGetValue("Connection Lifetime", out var v) || TryGetValue("Load Balance Timeout", out v)) && int.TryParse(v?.ToString(), out var n) && n > 0 ? n : 0;
+        set => this["Connection Lifetime"] = value;
+    }
+
+    /// <summary>
+    /// Seconds a pooled session may sit idle before it is closed (default 300); sessions
+    /// up to Min Pool Size are kept. Key: <c>Connection Idle Timeout</c>.
+    /// </summary>
+    public int ConnectionIdleTimeout
+    {
+        get => TryGetValue("Connection Idle Timeout", out var v) && int.TryParse(v?.ToString(), out var n) && n > 0 ? n : 300;
+        set => this["Connection Idle Timeout"] = value;
+    }
+
+    /// <summary>
+    /// Seconds of idleness before TCP keep-alive probes start, so a firewall does not drop
+    /// a quiet session; 0 (the default) leaves keep-alive off. Key: <c>Keep Alive</c>
+    /// (<c>true</c> means 60).
+    /// </summary>
+    public int KeepAlive
+    {
+        get
+        {
+            if (!TryGetValue("Keep Alive", out var v)) return 0;
+            var text = v?.ToString();
+            if (bool.TryParse(text, out var on)) return on ? 60 : 0;
+            return int.TryParse(text, out var n) && n > 0 ? n : 0;
+        }
+        set => this["Keep Alive"] = value;
+    }
 }

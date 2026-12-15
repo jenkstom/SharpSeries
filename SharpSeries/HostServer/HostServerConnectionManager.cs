@@ -62,6 +62,18 @@ public class HostServerConnectionManager : HostServerSessionBase
     /// True while an explicit transaction is active on this session. Statements then run
     /// under commitment control and are not committed until the transaction ends.
     /// </summary>
+    /// <summary>Receives the SQL warnings (positive SQLCODEs other than +100) replies carry; set by the owning connection.</summary>
+    internal Action<Db2Warning>? WarningReceived { get; set; }
+
+    private void ReportWarning(DbReply reply)
+    {
+        if (WarningReceived is not { } sink || reply.IsError) return;
+        if (reply.SqlCa is not { SqlCode: > 0 and not 100 } sqlca) return;
+        var warning = new Db2Warning(sqlca.SqlCode, sqlca.SqlState, reply.MessageId, reply.FirstLevelText ?? $"SQL warning {sqlca.SqlCode}");
+        try { sink(warning); }
+        catch (Exception ex) { Db2Logger.Warn($"[{nameof(HostServerConnectionManager)}] An InfoMessage handler threw: {ex.Message}"); }
+    }
+
     public bool InTransaction { get; private set; }
 
     /// <summary>
@@ -399,10 +411,17 @@ public class HostServerConnectionManager : HostServerSessionBase
     /// </summary>
     private async Task<DbReply> ExchangeAsync(ReadOnlyMemory<byte> packet, string operation, CancellationToken cancellationToken)
     {
+        if (Options.DataCompression && packet.Length >= 24 && System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(packet.Span.Slice(20, 4)) != 0)
+        {
+            // Ask for the reply RLE compressed (ORS bit 14), as JTOpen does with "data compression".
+            var copy = packet.ToArray();
+            copy[21] |= 0x04;
+            packet = copy;
+        }
         await SendPacketAsync(MemoryMarshalAsMemory(packet), cancellationToken).ConfigureAwait(false);
         var bytes = await ReceiveReplyWithBodyAsync(0x2800, cancellationToken).ConfigureAwait(false)
             ?? throw new IOException($"Host Server dropped the connection during {operation}.");
-        return new DbReply(bytes);
+        return new DbReply(RleCompression.ExpandReply(bytes));
     }
 
     private static Memory<byte> MemoryMarshalAsMemory(ReadOnlyMemory<byte> memory)
@@ -730,6 +749,8 @@ public class HostServerConnectionManager : HostServerSessionBase
             throw reply.ToException("SQL execute");
         }
 
+        ReportWarning(reply);
+
         // A commit would close the procedure's result sets before the reader reads them.
         if (autoCommit && !keep)
             await CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -846,6 +867,7 @@ public class HostServerConnectionManager : HostServerSessionBase
         var reply = await ExchangeAsync(request.ToArray(), "SQL prepare", cancellationToken).ConfigureAwait(false);
         Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Prepare reply: class={reply.ErrorClass}, rc={reply.ReturnCode}");
         reply.ThrowIfError("SQL prepare");
+        ReportWarning(reply);
 
         var result = new QueryResult();
         QueryExecutor.ParseFormatAndResults(reply.Bytes, result);
@@ -908,6 +930,7 @@ public class HostServerConnectionManager : HostServerSessionBase
             var end = ClassifyBlockEnd(reply.ErrorClass, reply.ReturnCode);
             if (end == BlockEnd.Error)
                 throw reply.ToException("SQL open");
+            ReportWarning(reply);
 
             QueryExecutor.ParseFormatAndResults(reply.Bytes, result);
             result.CursorName = cursorName;

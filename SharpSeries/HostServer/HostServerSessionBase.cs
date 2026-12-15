@@ -103,6 +103,12 @@ public abstract class HostServerSessionBase
     /// </summary>
     public TlsOptions? Tls { get; set; }
 
+    /// <summary>Seconds of idleness before TCP keep-alive probes start; 0 leaves keep-alive off.</summary>
+    public int KeepAliveSeconds { get; set; }
+
+    /// <summary>When the session was created, for the pool's connection lifetime.</summary>
+    public DateTime CreatedUtc { get; } = DateTime.UtcNow;
+
     /// <summary>
     /// The multi-factor authentication code (a TOTP code) sent at sign-on when the server
     /// asks for one; null for none. Set before connecting.
@@ -139,7 +145,7 @@ public abstract class HostServerSessionBase
         Db2Logger.Info($"[{GetType().Name}] Connecting to {service} on port {port}{(Port > 0 ? " (from the connection string)" : "")}{(Tls != null ? " with TLS" : "")}");
 
         // 2. Physical TCP Connection (TLS-wrapped when asked)
-        _stream = new HostServerStream();
+        _stream = new HostServerStream { KeepAliveSeconds = KeepAliveSeconds };
         await _stream.ConnectAsync(host, port, Tls, cancellationToken).ConfigureAwait(false);
 
         // 3. Handshake Step 1: Exchange Random Seeds

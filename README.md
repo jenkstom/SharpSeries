@@ -23,7 +23,9 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **All the data types** — including BLOB, CLOB, DBCLOB and XML (inline or through locators) and DECIMAL/DECFLOAT values beyond .NET `decimal` (`Db2Decimal`)
 - **Sign-on at every password level** — DES, SHA-1 and SHA-512 (QPWDLVL 4) password substitutes, multi-factor codes, and `Db2AuthenticationException` saying why a sign-on failed
 - **TLS** — encrypted connections on the host servers' secure ports
-- **Connection pooling** — built-in connection pool for high-throughput workloads; sessions whose state a statement changed are not reused
+- **Connection pooling** — built-in connection pool for high-throughput workloads, with minimum size, lifetime, idle timeout, `ClearPool` and TCP keep-alive; sessions whose state a statement changed are not reused
+- **Data compression** — the server's run-length compression of replies, on by default
+- **Savepoints and warnings** — `Save` / `Rollback(name)` / `Release`, and SQL warnings through `InfoMessage`
 - **Extended dynamic** — optional SQL package support, as in JTOpen
 - **DataAdapter, CommandBuilder and GetSchema** — `Db2DataAdapter` with generated INSERT/UPDATE/DELETE, `DeriveParameters`, and schema collections from the QSYS2 catalog
 - **TransactionScope** — connections enlist in the ambient transaction (single-phase)
@@ -146,6 +148,8 @@ Queues can be created, cleared and deleted from code (`CreateAsync`, `ClearAsync
 | **Encrypt** | `true` for TLS (ports 9471/9472)                 | `false`          |
 | **LOB Threshold** | LOB bytes sent inline with a row           | `15728640`       |
 | **Extended Dynamic** | Use an SQL package (`Package`, `Package Library`) | `false` |
+| **Min Pool Size** / **Connection Lifetime** | Pool minimum and session lifetime (s) | `0` / `0` |
+| **Data Compression** | RLE-compressed replies                   | `true`           |
 
 The [User Guide](USERGUIDE.md#connection-strings) lists every key, including pooling,
 timeouts, `TrustServerCertificate` and `Cancel Ends Job`.

@@ -366,6 +366,28 @@ public class Db2DataReader : DbDataReader
         }
         if (typeof(T) == typeof(Db2Decimal))
             return (T)(object)GetDb2Decimal(ordinal);
+        if (typeof(T) == typeof(DateOnly) || typeof(T) == typeof(TimeOnly) || typeof(T) == typeof(DateTimeOffset)
+            || typeof(T) == typeof(DateOnly?) || typeof(T) == typeof(TimeOnly?) || typeof(T) == typeof(DateTimeOffset?))
+        {
+            if (IsDBNull(ordinal))
+            {
+                if (Nullable.GetUnderlyingType(typeof(T)) != null) return default!;
+                throw new InvalidCastException($"Column {ordinal} is null.");
+            }
+            object value = GetValue(ordinal);
+            var target = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
+            object converted = (target.Name, value) switch
+            {
+                (nameof(DateOnly), DateTime d) => DateOnly.FromDateTime(d),
+                (nameof(TimeOnly), TimeSpan t) => TimeOnly.FromTimeSpan(t),
+                (nameof(TimeOnly), DateTime d) => TimeOnly.FromDateTime(d),
+                (nameof(DateTimeOffset), DateTime d) => new DateTimeOffset(DateTime.SpecifyKind(d, DateTimeKind.Unspecified), TimeSpan.Zero),
+                _ => throw new InvalidCastException($"Column {ordinal} ({value.GetType().Name}) cannot be read as {target.Name}."),
+            };
+            return (T)converted;
+        }
+        if (Nullable.GetUnderlyingType(typeof(T)) != null && IsDBNull(ordinal))
+            return default!;
         return base.GetFieldValue<T>(ordinal);
     }
 
@@ -544,6 +566,23 @@ public class Db2DataReader : DbDataReader
         if (GetValue(ordinal) is not byte[] data)
             throw new InvalidCastException($"Column {ordinal} is not binary.");
         return CopySegment(data, dataOffset, buffer, bufferOffset, length);
+    }
+
+    /// <summary>A read-only stream over a binary column's value (BLOB, VARBINARY, ...).</summary>
+    public override Stream GetStream(int ordinal)
+    {
+        if (GetValue(ordinal) is not byte[] data)
+            throw new InvalidCastException($"Column {ordinal} is not binary.");
+        return new MemoryStream(data, writable: false);
+    }
+
+    /// <summary>A reader over a text column's value (CLOB, DBCLOB, XML, VARCHAR, ...); empty for null.</summary>
+    public override TextReader GetTextReader(int ordinal)
+    {
+        if (IsDBNull(ordinal)) return new StringReader(string.Empty);
+        if (GetValue(ordinal) is not string text)
+            throw new InvalidCastException($"Column {ordinal} is not text.");
+        return new StringReader(text);
     }
 
     public override char GetChar(int ordinal) => Convert.ToChar(GetValue(ordinal));

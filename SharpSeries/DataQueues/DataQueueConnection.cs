@@ -103,6 +103,7 @@ public sealed class DataQueueConnection : IDisposable
                 Port = b.Port,
                 Tls = b.TlsOptions,
                 AdditionalAuthenticationFactor = b.AdditionalAuthenticationFactor is { Length: > 0 } f ? f : null,
+                KeepAliveSeconds = b.KeepAlive,
             };
             try
             {

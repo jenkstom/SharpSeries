@@ -43,7 +43,7 @@ public static class ConnectionPool
         ConnectOptions? connectOptions = null)
     {
         var options = connectOptions ?? ConnectOptions.Default;
-        var newConnection = new HostServerConnectionManager { Options = options, Tls = options.Tls, AdditionalAuthenticationFactor = options.AdditionalAuthenticationFactor };
+        var newConnection = new HostServerConnectionManager { Options = options, Tls = options.Tls, AdditionalAuthenticationFactor = options.AdditionalAuthenticationFactor, KeepAliveSeconds = options.KeepAliveSeconds };
         try
         {
             await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, cancellationToken).ConfigureAwait(false);
@@ -75,4 +75,11 @@ public static class ConnectionPool
     /// </summary>
     public static void ClearAllPools()
         => HostServerConnectionPool<HostServerConnectionManager>.ClearAllPools();
+
+    /// <summary>
+    /// Disconnects the idle sessions of one connection string's pool; sessions in use are
+    /// disconnected when they are returned instead of being pooled again.
+    /// </summary>
+    public static void ClearPool(string connectionString)
+        => HostServerConnectionPool<HostServerConnectionManager>.ClearPool(connectionString);
 }

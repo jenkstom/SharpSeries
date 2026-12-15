@@ -20,6 +20,9 @@ public class HostServerStream : IDisposable
         _stream = Stream.Null;
     }
 
+    /// <summary>Seconds of idleness before TCP keep-alive probes start; 0 leaves keep-alive off.</summary>
+    public int KeepAliveSeconds { get; set; }
+
     public Task ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
         => ConnectAsync(host, port, tls: null, cancellationToken);
 
@@ -34,6 +37,20 @@ public class HostServerStream : IDisposable
         _port = port;
         Db2Logger.Trace($"[{nameof(HostServerStream)}] Attempting TCP connection to {_host}:{_port}");
         
+        if (KeepAliveSeconds > 0)
+        {
+            var socket = _client.Client;
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            try
+            {
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, KeepAliveSeconds);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, Math.Max(1, KeepAliveSeconds / 4));
+            }
+            catch (Exception ex) when (ex is SocketException or PlatformNotSupportedException)
+            {
+                Db2Logger.Debug($"[{nameof(HostServerStream)}] Keep-alive timing not supported here ({ex.Message}); using the system's.");
+            }
+        }
         await _client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
         _stream = _client.GetStream();
         

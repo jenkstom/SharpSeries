@@ -135,6 +135,48 @@ public sealed class HostServerConnectionPoolTests : IDisposable
         Assert.NotSame(session, await GetAsync());
     }
 
+    [Fact]
+    public async Task ClearPoolClosesIdleSessionsAndLeasedOnesOnReturn()
+    {
+        var idle = await GetAsync();
+        var leased = await GetAsync();
+        Return(idle);
+
+        HostServerConnectionPool<HostServerConnectionManager>.ClearPool(_key);
+        Assert.False(idle.CanBeReused);
+        Return(leased);
+        Assert.False(leased.CanBeReused);
+        Assert.Equal(0, HostServerConnectionPool<HostServerConnectionManager>.IdleCount(_key));
+    }
+
+    [Fact]
+    public async Task SessionsPastTheirLifetimeAreClosedOnReturn()
+    {
+        var options = PoolOptions.Default with { ConnectionLifetime = TimeSpan.FromMilliseconds(50) };
+        var session = await GetAsync(options);
+        await Task.Delay(100);
+        Return(session);
+
+        Assert.False(session.CanBeReused);
+        Assert.NotSame(session, await GetAsync(options));
+    }
+
+    [Fact]
+    public async Task MinPoolSizeWarmsTheIdleStackAndSurvivesTheIdleTimeout()
+    {
+        var options = new PoolOptions(10, TimeSpan.FromSeconds(5), TimeSpan.Zero) { MinPoolSize = 3 };
+        var first = await GetAsync(options);
+        Return(first);
+        for (int i = 0; i < 100 && HostServerConnectionPool<HostServerConnectionManager>.IdleCount(_key) < 3; i++)
+            await Task.Delay(20);
+
+        Assert.Equal(3, HostServerConnectionPool<HostServerConnectionManager>.IdleCount(_key));
+        Assert.Equal(3, _factoryCalls);
+        // A zero idle timeout would close them all, but the pool keeps its minimum.
+        await GetAsync(options);
+        Assert.True(_factoryCalls <= 4);
+    }
+
     public void Dispose()
     {
         HostServerConnectionPool<HostServerConnectionManager>.ClearAllPools();

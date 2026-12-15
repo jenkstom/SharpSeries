@@ -49,6 +49,11 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | **Pooling** | Reuse signed-on sessions. With `false`, every `Open` signs on and every `Close` signs off. | `true` |
 | **Enlist** | Open inside a `TransactionScope` joins its transaction. See [TransactionScope](#transactionscope). | `true` |
 | **Max Pool Size** | Most sessions open at once for this connection string, in use or idle. `Open` waits for one to come free. | `100` |
+| **Min Pool Size** | Sessions the pool keeps signed on for this connection string. After the first `Open` the pool fills up to this many in the background, and the idle timeout never closes them below it. | `0` |
+| **Connection Lifetime** (or **Load Balance Timeout**) | Seconds a session may live. An older session is signed off when it is returned instead of being pooled. `0` means no limit. | `0` |
+| **Connection Idle Timeout** | Seconds a session may sit idle in the pool before it is signed off. | `300` |
+| **Keep Alive** | Seconds of idleness after which TCP keep-alive probes check the connection, so a firewall or NAT does not drop a quiet session. `true` means 60; `0` or `false` turns it off. | `0` |
+| **Data Compression** | Ask the database server to compress its replies with run-length encoding, as JTOpen's `data compression` does. Rows padded with blanks or zeros shrink several times over; turn it off only to save a little CPU on a fast LAN. | `true` |
 | **Connection Timeout** | Seconds `Open` may take, covering both the wait for a pooled session and signing on. `0` waits indefinitely. Throws `TimeoutException`. | `30` |
 | **Encrypt** (or **SSL**, **Secure**) | Encrypt the connection with TLS, using the host servers' secure ports (`as-database-s`, normally 9471; `as-dtaq-s`, 9472). The server needs a certificate assigned to its host servers in Digital Certificate Manager. See [TLS](#tls). | `false` |
 | **TrustServerCertificate** | With `Encrypt`, accept any server certificate. Only for test systems with self-signed certificates: the traffic is encrypted but the server is not authenticated. | `false` |
@@ -98,7 +103,8 @@ string. The pool only hands out sessions it can trust:
   disconnected instead.
 - **Health-checked.** A session whose socket failed, whose server hung up, or whose
   request was cancelled before its reply arrived is never pooled. Idle sessions are
-  closed after 5 minutes.
+  closed after 5 minutes (`Connection Idle Timeout`), except the `Min Pool Size` the pool
+  keeps, and sessions older than `Connection Lifetime` are not reused.
 - **One owner at a time.** A connection supports one operation at a time. A second
   thread using the same connection while a request is outstanding gets an
   `InvalidOperationException` ("busy") instead of someone else's reply. Use one
@@ -111,6 +117,11 @@ string. The pool only hands out sessions it can trust:
   (library list, job attributes, overrides), `DECLARE GLOBAL TEMPORARY TABLE`, and DDL
   naming QTEMP. The next `Open` gets a fresh server job. Procedures that change these
   internally cannot be seen; avoid them on pooled connections, or set `Pooling=false`.
+
+`Db2Connection.ClearPool(connection)` signs off the idle sessions of that connection's
+pool, and sessions in use are signed off when they are returned instead of being pooled.
+`Db2Connection.ClearAllPools()` does the same for every pool, for example after the server
+restarted its host servers.
 
 ---
 
@@ -351,6 +362,12 @@ as DATALINK.
 | BLOB | `byte[]` | |
 | CLOB, DBCLOB, XML | `string` | A CLOB with CCSID 65535 is `byte[]`. |
 
+`GetFieldValue<T>` also reads DATE as `DateOnly`, TIME as `TimeOnly`, and DATE or
+TIMESTAMP as `DateTimeOffset` (the IBM i value carries no time zone, so the offset is
+zero). For a null value a nullable type (`int?`, `DateOnly?`, ...) gives `null` and any
+other type throws `InvalidCastException`. `GetStream` gives a read-only stream over a
+binary value, and `GetTextReader` a reader over a text value (empty for null).
+
 When it signs on, the connection asks the server for ISO dates and times, so results
 never depend on the job's date format, which may otherwise be a two-digit-year `*MDY`. It
 also asks for the super extended data formats and, once the server has named its
@@ -486,6 +503,24 @@ catch (Exception ex)
     Console.WriteLine($"Transaction rolled back: {ex.Message}");
 }
 ```
+
+### Savepoints
+
+`Save(name)` sets a savepoint in the transaction, `Rollback(name)` undoes the work done
+since it, and `Release(name)` drops it. They run `SAVEPOINT name ON ROLLBACK RETAIN
+CURSORS`, `ROLLBACK TO SAVEPOINT name` and `RELEASE SAVEPOINT name`. A name that is not
+an ordinary SQL identifier is quoted.
+
+```csharp
+using var tx = connection.BeginTransaction();
+// ... insert the order ...
+tx.Save("lines");
+try { /* ... insert the lines ... */ }
+catch (Db2Exception) { tx.Rollback("lines"); }
+tx.Commit();
+```
+
+`CommitAsync` and `RollbackAsync` run asynchronously.
 
 ### TransactionScope
 
@@ -665,7 +700,22 @@ Default Schema, or set the schema back before closing.
 `connection.ServerVersion` is the release the server reports when the connection opens,
 such as `V7R5M0`. `connection.Database` is the relational database name in use.
 `ChangeDatabase` throws `NotSupportedException`: an IBM i session cannot switch databases,
-so open a connection with **Database** set instead.
+so open a connection with **Database** set instead. `connection.ServerJob` names the
+server job serving an open connection, such as `047174/QUSER/QZDASOINIT`: use it to find
+the job in `WRKACTJOB` or its job log.
+
+### Warnings (InfoMessage)
+
+A statement that succeeds with a warning (a positive SQLCODE other than 100, such as
+SQL7905 "table created but was not journaled") raises `Db2Connection.InfoMessage`:
+
+```csharp
+connection.InfoMessage += (_, e) =>
+    Console.WriteLine($"SQL{e.Warning.SqlCode} ({e.Warning.SqlState}): {e.Message}");
+```
+
+`e.Warning` carries the SQLCODE, SQLSTATE, message ID and message text. An exception the
+handler throws is logged and does not fail the statement.
 
 ### EBCDIC Encoding (CCSID)
 

@@ -27,7 +27,48 @@ public class Db2Connection : DbConnection
     /// communication with the IBM i Host Server. This is internal so the provider's
     /// components (like DbCommand) can use it, but it remains hidden from end-users.
     /// </summary>
-    internal HostServerConnectionManager? HostServerManager { get; private set; }
+    internal HostServerConnectionManager? HostServerManager
+    {
+        get => _manager;
+        private set
+        {
+            if (_manager != null) _manager.WarningReceived = null;
+            _manager = value;
+            if (value != null) value.WarningReceived = w => InfoMessage?.Invoke(this, new Db2InfoMessageEventArgs(w));
+        }
+    }
+    private HostServerConnectionManager? _manager;
+
+    /// <summary>
+    /// Raised for each SQL warning the server returns with a statement that succeeded
+    /// (a positive SQLCODE other than +100, no rows), such as SQL0445 when a value was
+    /// truncated. Runs on the thread that ran the statement; an exception it throws is logged
+    /// and ignored.
+    /// </summary>
+    public event EventHandler<Db2InfoMessageEventArgs>? InfoMessage;
+
+    /// <summary>
+    /// The server job running this connection's SQL, as IBM i names it
+    /// (<c>number/user/name</c>, e.g. <c>123456/QUSER/QZDASOINIT</c>), for WRKJOB, job logs
+    /// or QSYS2.JOB_INFO; null when closed.
+    /// </summary>
+    public string? ServerJob => HostServerManager?.ServerJobIdentifier is { Length: 26 } id
+        ? $"{id[20..].Trim()}/{id[10..20].Trim()}/{id[..10].Trim()}"
+        : null;
+
+    /// <summary>
+    /// Empties the pool of <paramref name="connection"/>'s connection string: idle sessions
+    /// are signed off now, sessions in use when they are closed. Use it after a server
+    /// restart or password change.
+    /// </summary>
+    public static void ClearPool(Db2Connection connection)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        SharpSeries.Pool.ConnectionPool.ClearPool(connection.ConnectionString);
+    }
+
+    /// <summary>Empties every connection pool, as <see cref="ClearPool"/> does for one.</summary>
+    public static void ClearAllPools() => SharpSeries.Pool.ConnectionPool.ClearAllPools();
 
     /// <summary>
     /// Gets or sets the string used to open a Db2 database.

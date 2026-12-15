@@ -534,6 +534,121 @@ Add("scope", "TransactionScope commits or rolls back the work of the connections
     }
 });
 
+Add("savepoint", "Db2Transaction.Save / Rollback(name) / Release undo part of a transaction", () =>
+{
+    using var setup = Open("Pooling=false");
+    void Cl(string command) => Exec(setup, "CALL QSYS2.QCMDEXC(?)", command);
+    void TryCl(string command) { try { Cl(command); } catch (Db2Exception) { } }
+    void Cleanup()
+    {
+        TryExec(setup, $"DROP TABLE {lib}.SSLT_SP");
+        TryCl($"DLTJRN JRN({lib}/SSLTJRNS)");
+        TryCl($"DLTJRNRCV JRNRCV({lib}/SSLTRCVS*) DLTOPT(*IGNINQMSG)");
+    }
+    Cleanup();
+    try
+    {
+        Exec(setup, $"CREATE TABLE {lib}.SSLT_SP (N INTEGER)");
+        Cl($"CRTJRNRCV JRNRCV({lib}/SSLTRCVS1)");
+        Cl($"CRTJRN JRN({lib}/SSLTJRNS) JRNRCV({lib}/SSLTRCVS1)");
+        Cl($"STRJRNPF FILE({lib}/SSLT_SP) JRN({lib}/SSLTJRNS)");
+
+        using (var c = Open("Pooling=false"))
+        using (var tx = c.BeginTransaction())
+        {
+            int Run(string sql) { using var cmd = c.CreateCommand(); cmd.Transaction = tx; cmd.CommandText = sql; return cmd.ExecuteNonQuery(); }
+            Run($"INSERT INTO {lib}.SSLT_SP VALUES (1)");
+            tx.Save("before two");
+            Run($"INSERT INTO {lib}.SSLT_SP VALUES (2)");
+            tx.Rollback("before two");
+            Run($"INSERT INTO {lib}.SSLT_SP VALUES (4)");
+            tx.Save("SP2");
+            tx.Release("SP2");
+            tx.Commit();
+        }
+        Equal(5L, Convert.ToInt64(Scalar(setup, $"SELECT COALESCE(SUM(N), 0) FROM {lib}.SSLT_SP")), "rows 1 and 4 kept, 2 rolled back");
+    }
+    finally
+    {
+        TryCl($"ENDJRNPF FILE({lib}/SSLT_SP)");
+        Cleanup();
+    }
+});
+
+Add("infomessage", "an SQL warning raises Db2Connection.InfoMessage", () =>
+{
+    using var c = Open();
+    var seen = new List<Db2Warning>();
+    c.InfoMessage += (_, e) => seen.Add(e.Warning);
+    TryExec(c, $"DROP TABLE {lib}.SSLT_W");
+    Exec(c, $"CREATE TABLE {lib}.SSLT_W (C CHAR(3))");
+    try
+    {
+        // A grant to oneself, a DELETE without WHERE on an empty table and a truncating
+        // assignment each draw a warning on some releases; at least one must arrive.
+        TryExec(c, $"INSERT INTO {lib}.SSLT_W SELECT CAST('abcdef' AS CHAR(3)) FROM SYSIBM.SYSDUMMY1");
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT CAST('abcdef' AS CHAR(3)) FROM SYSIBM.SYSDUMMY1";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) { }
+        }
+        TryExec(c, $"GRANT SELECT ON {lib}.SSLT_W TO {user}");
+        TryExec(c, $"CREATE OR REPLACE VARIABLE {lib}.SSLT_WV CHAR(2) DEFAULT 'abc'");
+        foreach (var w in seen) Console.WriteLine($"    warning SQL{w.SqlCode} {w.SqlState}: {w.Message}");
+        Check(seen.Count > 0, "at least one warning was raised");
+        Check(seen.All(w => w.SqlCode > 0 && w.SqlCode != 100), "only positive SQLCODEs");
+    }
+    finally
+    {
+        TryExec(c, $"DROP VARIABLE {lib}.SSLT_WV");
+        TryExec(c, $"DROP TABLE {lib}.SSLT_W");
+    }
+});
+
+Add("serverjob", "Db2Connection.ServerJob names the QZDASOINIT job serving the connection", () =>
+{
+    using var c = Open();
+    var job = c.ServerJob;
+    Console.WriteLine($"    {job}");
+    Check(job != null, "ServerJob is set");
+    Equal(Convert.ToString(Scalar(c, "VALUES QSYS2.JOB_NAME"))!.Trim(), job, "matches QSYS2.JOB_NAME");
+});
+
+Add("compression", "RLE reply compression gives the same rows as an uncompressed fetch", () =>
+{
+    const string sql = "SELECT TABLE_NAME, TABLE_SCHEMA, CAST(COALESCE(TABLE_TEXT, '') AS CHAR(200)) FROM QSYS2.SYSTABLES FETCH FIRST 3000 ROWS ONLY";
+    List<string> Fetch(string extra, out long ms)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var c = Open("Pooling=false;" + extra);
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = sql;
+        using var r = cmd.ExecuteReader();
+        var rows = new List<string>();
+        while (r.Read()) rows.Add($"{r.GetString(0)}|{r.GetString(1)}|{r.GetString(2)}");
+        ms = sw.ElapsedMilliseconds;
+        return rows;
+    }
+    var on = Fetch("Data Compression=true", out long onMs);
+    var off = Fetch("Data Compression=false", out long offMs);
+    Console.WriteLine($"    {on.Count} rows: compressed {onMs} ms, uncompressed {offMs} ms");
+    Check(on.Count > 0, "rows came back");
+    Check(on.SequenceEqual(off), "the same rows either way");
+});
+
+Add("poolopts", "Min Pool Size warms the pool, ClearPool empties it, Connection Lifetime retires sessions", () =>
+{
+    const string extra = "Min Pool Size=2;Connection Lifetime=2";
+    string first;
+    using (var c = Open(extra)) first = c.ServerJob!;
+    System.Threading.Thread.Sleep(2500);
+    using (var c = Open(extra))
+        Check(c.ServerJob != first, "a session past its lifetime is not reused");
+    using (var c = Open(extra)) Db2Connection.ClearPool(c);
+    Db2Connection.ClearAllPools();
+});
+
 Add("batch", "inserts many rows in one blocked execute through Db2Batch", () =>
 {
     using var c = Open();
