@@ -12,7 +12,19 @@ namespace SharpSeries.Data;
 /// Provides methods to execute commands that return single values, result sets, or just row counts.
 /// </summary>
 public class Db2Command : DbCommand
+#if !NET
+    , IAsyncDisposable
+#endif
 {
+#if !NET
+    /// <summary>Disposes the object; on .NET Standard 2.0 the base class has no asynchronous disposal.</summary>
+    public virtual ValueTask DisposeAsync()
+    {
+        Dispose();
+        return default;
+    }
+#endif
+
     private string _commandText = string.Empty;
     private int _commandTimeout = 30; // Default timeout of 30 seconds for command execution
     private CommandType _commandType = CommandType.Text; // Default to raw SQL text
@@ -198,7 +210,7 @@ public class Db2Command : DbCommand
     /// </summary>
     public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
-        await using var reader = await ExecuteDbDataReaderAsync(CommandBehavior.Default, cancellationToken).ConfigureAwait(false);
+        await using var reader = (Db2DataReader)await ExecuteDbDataReaderAsync(CommandBehavior.Default, cancellationToken).ConfigureAwait(false);
         if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false) && reader.FieldCount > 0)
             return reader.GetValue(0);
         return null;
@@ -223,7 +235,11 @@ public class Db2Command : DbCommand
     }
 
     /// <inheritdoc cref="Prepare"/>
+#if NET
     public override Task PrepareAsync(CancellationToken cancellationToken = default)
+#else
+    public Task PrepareAsync(CancellationToken cancellationToken = default)
+#endif
     {
         var db2conn = OpenConnection();
         var statement = ResolveStatement();

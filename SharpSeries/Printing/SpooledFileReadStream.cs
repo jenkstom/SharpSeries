@@ -35,7 +35,11 @@ internal sealed class SpooledFileReadStream : Stream
     public override int Read(byte[] buffer, int offset, int count)
         => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
 
+#if NET
     public override async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken cancellationToken = default)
+#else
+    public async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken cancellationToken = default)
+#endif
     {
         ObjectDisposedException.ThrowIf(_closed, this);
         if (destination.Length == 0) return 0;
@@ -58,7 +62,11 @@ internal sealed class SpooledFileReadStream : Stream
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
+#if NET
     public override async ValueTask DisposeAsync()
+#else
+    public async ValueTask DisposeAsync()
+#endif
     {
         if (!_closed)
         {
@@ -66,7 +74,11 @@ internal sealed class SpooledFileReadStream : Stream
             if (_session.LeaseGeneration == _lease && !_session.IsBroken)
                 await _session.CloseAsync(_handle, CancellationToken.None).ConfigureAwait(false);
         }
+#if NET
         await base.DisposeAsync().ConfigureAwait(false);
+#else
+        Dispose();
+#endif
     }
 
     protected override void Dispose(bool disposing)

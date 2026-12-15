@@ -41,6 +41,7 @@ public class HostServerStream : IDisposable
         {
             var socket = _client.Client;
             socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+#if NET
             try
             {
                 socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, KeepAliveSeconds);
@@ -50,8 +51,19 @@ public class HostServerStream : IDisposable
             {
                 Db2Logger.Debug($"[{nameof(HostServerStream)}] Keep-alive timing not supported here ({ex.Message}); using the system's.");
             }
+#else
+            // .NET Standard 2.0 cannot set the probe timing: the system's applies.
+#endif
         }
+#if NET
         await _client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+#else
+        using (cancellationToken.Register(() => _client.Dispose()))
+        {
+            try { await _client.ConnectAsync(host, port).ConfigureAwait(false); }
+            catch (Exception) when (cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
+        }
+#endif
         _stream = _client.GetStream();
         
         if (_client.Client.RemoteEndPoint != null)
@@ -61,6 +73,7 @@ public class HostServerStream : IDisposable
 
         if (tls != null)
         {
+#if NET
             var ssl = new System.Net.Security.SslStream(_stream, leaveInnerStreamOpen: false);
             var options = new System.Net.Security.SslClientAuthenticationOptions
             {
@@ -72,6 +85,15 @@ public class HostServerStream : IDisposable
             try
             {
                 await ssl.AuthenticateAsClientAsync(options, cancellationToken).ConfigureAwait(false);
+#else
+            var ssl = tls.TrustServerCertificate
+                ? new System.Net.Security.SslStream(_stream, false, (_, _, _, _) => true)
+                : new System.Net.Security.SslStream(_stream, false);
+            try
+            {
+                // SslProtocols.None: the operating system's choice.
+                await ssl.AuthenticateAsClientAsync(tls.TargetHost ?? host, null, System.Security.Authentication.SslProtocols.None, checkCertificateRevocation: false).ConfigureAwait(false);
+#endif
             }
             catch (System.Security.Authentication.AuthenticationException ex)
             {
@@ -81,7 +103,12 @@ public class HostServerStream : IDisposable
                     (tls.TrustServerCertificate ? "" : " If the server uses a self-signed or private CA certificate, trust that CA on this machine, or set TrustServerCertificate=true for a test system."), ex);
             }
             _stream = ssl;
-            Db2Logger.Debug($"[{nameof(HostServerStream)}] TLS established with {host}:{port} ({ssl.SslProtocol}, {ssl.NegotiatedCipherSuite}).");
+#if NET
+            string cipher = ssl.NegotiatedCipherSuite.ToString();
+#else
+            string cipher = ssl.CipherAlgorithm.ToString();
+#endif
+            Db2Logger.Debug($"[{nameof(HostServerStream)}] TLS established with {host}:{port} ({ssl.SslProtocol}, {cipher}).");
         }
     }
 

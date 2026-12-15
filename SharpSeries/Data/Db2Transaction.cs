@@ -68,7 +68,11 @@ public sealed class Db2Transaction : DbTransaction
     }
 
     /// <summary>Commits the transaction without blocking a thread on the reply.</summary>
+#if NET
     public override async Task CommitAsync(CancellationToken cancellationToken = default)
+#else
+    public async Task CommitAsync(CancellationToken cancellationToken = default)
+#endif
     {
         var manager = ActiveManager();
         await manager.CommitTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -76,7 +80,11 @@ public sealed class Db2Transaction : DbTransaction
     }
 
     /// <summary>Rolls the transaction back without blocking a thread on the reply.</summary>
+#if NET
     public override async Task RollbackAsync(CancellationToken cancellationToken = default)
+#else
+    public async Task RollbackAsync(CancellationToken cancellationToken = default)
+#endif
     {
         var manager = ActiveManager();
         try { await manager.RollbackTransactionAsync(cancellationToken).ConfigureAwait(false); }
@@ -84,22 +92,38 @@ public sealed class Db2Transaction : DbTransaction
     }
 
     /// <summary>Savepoints are supported.</summary>
+#if NET
     public override bool SupportsSavepoints => true;
+#else
+    public bool SupportsSavepoints => true;
+#endif
 
     /// <summary>
     /// Sets a savepoint (<c>SAVEPOINT name ON ROLLBACK RETAIN CURSORS</c>): a later
     /// <see cref="Rollback(string)"/> undoes only the work done after it. Setting a
     /// savepoint again with the same name moves it.
     /// </summary>
+#if NET
     public override void Save(string savepointName)
+#else
+    public void Save(string savepointName)
+#endif
         => RunSavepoint($"SAVEPOINT {SavepointName(savepointName)} ON ROLLBACK RETAIN CURSORS");
 
     /// <summary>Undoes the work done since the savepoint (<c>ROLLBACK TO SAVEPOINT</c>); the transaction stays active.</summary>
+#if NET
     public override void Rollback(string savepointName)
+#else
+    public void Rollback(string savepointName)
+#endif
         => RunSavepoint($"ROLLBACK TO SAVEPOINT {SavepointName(savepointName)}");
 
     /// <summary>Releases the savepoint (<c>RELEASE SAVEPOINT</c>), keeping the work done since it.</summary>
+#if NET
     public override void Release(string savepointName)
+#else
+    public void Release(string savepointName)
+#endif
         => RunSavepoint($"RELEASE SAVEPOINT {SavepointName(savepointName)}");
 
     private void RunSavepoint(string sql)

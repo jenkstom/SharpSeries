@@ -232,7 +232,7 @@ public sealed class RecordField
             int keep = maxBytes - maxBytes % blank.Length;
             for (int i = keep; i < bytes.Length; i++)
                 if (bytes[i] != blank[(i - keep) % blank.Length]) throw TooLong(bytes.Length);
-            bytes = bytes[..keep];
+            bytes = bytes.AsSpan(0, keep).ToArray();
         }
         bytes.CopyTo(destination);
         return bytes.Length;

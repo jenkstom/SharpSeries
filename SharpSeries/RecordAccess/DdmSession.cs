@@ -39,7 +39,8 @@ internal sealed class DdmSession : IDisposable
 
         string paddedUser = user.Trim().ToUpperInvariant().PadRight(10)[..10];
         byte[] userEbcdic = CcsidConverter.GetBytes(37, paddedUser);
-        byte[] clientSeed = RandomNumberGenerator.GetBytes(8);
+        byte[] clientSeed = new byte[8];
+        RandomNumberGenerator.Fill(clientSeed);
 
         // ACCSEC: try the SHA-1 substitute; the server answers with the mechanisms it
         // supports when it wants another (DES on QPWDLVL 0/1 systems).
@@ -52,7 +53,7 @@ internal sealed class DdmSession : IDisposable
             var offered = new List<ushort>();
             foreach (var (cp, data) in DdmProtocol.ParseParameters(accsecrd))
             {
-                if (cp == DdmProtocol.SECTKN && data.Length >= 8) serverSeed = data[..8];
+                if (cp == DdmProtocol.SECTKN && data.Length >= 8) serverSeed = data.AsSpan(0, 8).ToArray();
                 else if (cp == DdmProtocol.SECMEC)
                     for (int i = 0; i + 1 < data.Length; i += 2) offered.Add(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(i)));
             }

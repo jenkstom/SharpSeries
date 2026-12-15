@@ -29,7 +29,20 @@ Currently, the driver is available as a local project reference. To use it in yo
 dotnet add reference /path/to/SharpSeries/SharpSeries.csproj
 ```
 
-Ensure your project is targeting a compatible framework (the library targets `net10.0`).
+The library targets `net10.0`, `net8.0` and `netstandard2.0`; NuGet picks the closest one
+for your project. The `netstandard2.0` build is for .NET Framework 4.6.2 and later, Mono and
+other .NET Standard 2.0 hosts, and brings in `System.Memory`, `Microsoft.Bcl.AsyncInterfaces`,
+`Microsoft.Bcl.HashCode`, `System.Threading.Tasks.Extensions` and
+`System.Text.Encoding.CodePages`. It has everything else, but these are missing because
+.NET Standard 2.0 lacks them:
+
+| Feature | On `netstandard2.0` |
+|---|---|
+| `Db2Batch` / `connection.CreateBatch()` (ADO.NET `DbBatch`) | Not available; run the commands one by one in a transaction |
+| `DateOnly` / `TimeOnly` parameters and `GetFieldValue<DateOnly>` | Not available; use `DateTime` and `TimeSpan` |
+| `KeepAlive` probe timing | Keep-alive is switched on, but the operating system's probe timing applies |
+| TLS | Works; the log names the cipher algorithm rather than the full cipher suite |
+| `DbTransaction` savepoints, `CommitAsync`, `DisposeAsync` | Present as ordinary public methods on the `Db2` types rather than base-class overrides, so call them on `Db2Transaction`, `Db2Connection` and so on, not on `DbTransaction` |
 
 ---
 

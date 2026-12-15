@@ -107,7 +107,7 @@ public sealed class SpooledFileConnection : IDisposable
     /// <summary>Reads a spooled file's raw data into memory.</summary>
     public async Task<byte[]> ReadAllBytesAsync(SpooledFileInfo file, CancellationToken cancellationToken = default)
     {
-        await using var stream = await OpenReadAsync(file, cancellationToken).ConfigureAwait(false);
+        await using var stream = (SpooledFileReadStream)await OpenReadAsync(file, cancellationToken).ConfigureAwait(false);
         using var ms = new MemoryStream();
         await stream.CopyToAsync(ms, cancellationToken).ConfigureAwait(false);
         return ms.ToArray();

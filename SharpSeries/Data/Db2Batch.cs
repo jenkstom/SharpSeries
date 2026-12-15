@@ -1,3 +1,4 @@
+#if NET
 using System.Collections;
 using System.Data;
 using System.Data.Common;
@@ -309,3 +310,5 @@ public sealed class Db2BatchCommandCollection : DbBatchCommandCollection
     /// <inheritdoc/>
     protected override void SetBatchCommand(int index, DbBatchCommand batchCommand) => _commands[index] = (Db2BatchCommand)batchCommand;
 }
+
+#endif

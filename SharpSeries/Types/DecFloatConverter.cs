@@ -26,7 +26,13 @@ public static class DecFloatConverter
             _ => throw new InvalidDataException($"DECFLOAT field must be 8 or 16 bytes, not {source.Length}."),
         };
 
+#if NET
         var bits = new BigInteger(source, isUnsigned: true, isBigEndian: true);
+#else
+        byte[] le = new byte[source.Length + 1]; // a trailing zero keeps it positive
+        for (int i = 0; i < source.Length; i++) le[i] = source[source.Length - 1 - i];
+        var bits = new BigInteger(le);
+#endif
         int totalBits = source.Length * 8;
         int coefficientBits = totalBits - 6 - exponentContinuationBits;
 

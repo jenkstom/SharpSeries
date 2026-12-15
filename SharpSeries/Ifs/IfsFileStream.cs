@@ -125,6 +125,15 @@ public sealed class IfsFileStream : Stream
         return _position;
     }
 
+#if !NET
+    private static void ValidateBufferArguments(byte[] buffer, int offset, int count)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        if (offset < 0 || count < 0 || count > buffer.Length - offset)
+            throw new ArgumentOutOfRangeException(offset < 0 ? nameof(offset) : nameof(count));
+    }
+
+#endif
     /// <inheritdoc/>
     public override int Read(byte[] buffer, int offset, int count)
     {
@@ -133,7 +142,11 @@ public sealed class IfsFileStream : Stream
     }
 
     /// <inheritdoc/>
+#if NET
     public override int Read(Span<byte> buffer)
+#else
+    public int Read(Span<byte> buffer)
+#endif
     {
         byte[] rented = ArrayPool<byte>.Shared.Rent(buffer.Length);
         try
@@ -159,7 +172,11 @@ public sealed class IfsFileStream : Stream
     /// Reads up to <paramref name="buffer"/>.Length bytes from the current position.
     /// Returns 0 at the end of the file. A single read returns at most 16,000,000 bytes.
     /// </summary>
+#if NET
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+#else
+    public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+#endif
     {
         ThrowIfCannotRead();
         if (buffer.Length == 0) return 0;
@@ -177,7 +194,11 @@ public sealed class IfsFileStream : Stream
     }
 
     /// <inheritdoc/>
+#if NET
     public override void Write(ReadOnlySpan<byte> buffer)
+#else
+    public void Write(ReadOnlySpan<byte> buffer)
+#endif
         => WriteAsync(buffer.ToArray(), CancellationToken.None).AsTask().GetAwaiter().GetResult();
 
     /// <inheritdoc/>
@@ -188,7 +209,11 @@ public sealed class IfsFileStream : Stream
     }
 
     /// <summary>Writes the bytes at the current position, in as many requests as the server's block size needs.</summary>
+#if NET
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+#else
+    public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+#endif
     {
         ThrowIfCannotWrite();
         if (buffer.Length == 0) return;
@@ -233,12 +258,20 @@ public sealed class IfsFileStream : Stream
     }
 
     /// <summary>Closes the file on the server.</summary>
+#if NET
     public override async ValueTask DisposeAsync()
+#else
+    public async ValueTask DisposeAsync()
+#endif
     {
         if (!_closed)
             await CloseCoreAsync().ConfigureAwait(false);
         _closed = true;
+#if NET
         await base.DisposeAsync().ConfigureAwait(false);
+#else
+        Dispose();
+#endif
     }
 
     private async Task CloseCoreAsync()

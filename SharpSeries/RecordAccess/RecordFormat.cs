@@ -78,7 +78,7 @@ public sealed class RecordFormat
         await using (var cmd = Command(connection,
             "SELECT FORMAT_NAME, COALESCE(NUMBER_KEY_FIELDS, 0) FROM QSYS2.SYSFILES WHERE SYSTEM_TABLE_SCHEMA = ? AND SYSTEM_TABLE_NAME = ?",
             library, file))
-        await using (var r = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        await using (var r = (Db2DataReader)await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             if (!await r.ReadAsync(cancellationToken).ConfigureAwait(false))
                 throw new RecordAccessException($"File {library}/{file} was not found in QSYS2.SYSFILES.");
@@ -94,7 +94,7 @@ public sealed class RecordFormat
             await using (var cmd = Command(connection,
                 "SELECT SYSTEM_TABLE_SCHEMA, SYSTEM_TABLE_NAME FROM QSYS2.SYSINDEXES WHERE SYSTEM_INDEX_SCHEMA = ? AND SYSTEM_INDEX_NAME = ?",
                 library, file))
-            await using (var r = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            await using (var r = (Db2DataReader)await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (await r.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -134,7 +134,7 @@ public sealed class RecordFormat
             "SELECT SYSTEM_COLUMN_NAME, DATA_TYPE, LENGTH, COALESCE(NUMERIC_SCALE, 0), COALESCE(CCSID, 0), IS_NULLABLE " +
             "FROM QSYS2.SYSCOLUMNS WHERE SYSTEM_TABLE_SCHEMA = ? AND SYSTEM_TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
             library, file);
-        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using var r = (Db2DataReader)await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
@@ -182,7 +182,7 @@ public sealed class RecordFormat
     {
         var names = new List<string>();
         await using var cmd = Command(connection, sql, library, file);
-        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using var r = (Db2DataReader)await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false)) names.Add(r.GetString(0).Trim());
         return names;
     }

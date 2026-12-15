@@ -12,7 +12,19 @@ namespace SharpSeries.Data;
 /// with existing .NET data access patterns.
 /// </summary>
 public class Db2Connection : DbConnection
+#if !NET
+    , IAsyncDisposable
+#endif
 {
+#if !NET
+    /// <summary>Disposes the object; on .NET Standard 2.0 the base class has no asynchronous disposal.</summary>
+    public virtual ValueTask DisposeAsync()
+    {
+        Dispose();
+        return default;
+    }
+#endif
+
     // The builder responsible for parsing and managing the connection string properties.
     private Db2ConnectionStringBuilder _connectionStringBuilder = new();
     
@@ -454,6 +466,7 @@ public class Db2Connection : DbConnection
     public override DataTable GetSchema(string collectionName, string?[] restrictionValues)
         => SchemaCollections.Get(this, collectionName, restrictionValues);
 
+#if NET
     /// <summary>Batches are supported (<see cref="Db2Batch"/>).</summary>
     public override bool CanCreateBatch => true;
 
@@ -462,6 +475,7 @@ public class Db2Connection : DbConnection
 
     /// <summary>Creates a <see cref="Db2Batch"/> on this connection.</summary>
     public new Db2Batch CreateBatch() => new Db2Batch(this);
+#endif
 
     /// <summary>Creates a <see cref="Db2Command"/> on this connection.</summary>
     protected override DbCommand CreateDbCommand()

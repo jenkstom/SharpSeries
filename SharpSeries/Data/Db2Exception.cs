@@ -34,7 +34,11 @@ public sealed class Db2Exception : DbException
     public int SqlCode { get; }
 
     /// <summary>The five-character SQLSTATE, such as "42704"; null if the server sent none.</summary>
+#if NET
     public override string? SqlState => _sqlState;
+#else
+    public string? SqlState => _sqlState;
+#endif
 
     /// <summary>The IBM i message ID, such as "SQL0204" or "CPF2105"; null if the server sent none.</summary>
     public string? MessageId { get; }
@@ -52,7 +56,11 @@ public sealed class Db2Exception : DbException
     /// True for errors that may succeed if retried: lock and resource timeouts
     /// (SQLCODE -911, -913, -904) and deadlocks.
     /// </summary>
+#if NET
     public override bool IsTransient => SqlCode is -911 or -913 or -904 || SqlState is "40001" or "57033" or "57011";
+#else
+    public bool IsTransient => SqlCode is -911 or -913 or -904 || SqlState is "40001" or "57033" or "57011";
+#endif
 
     /// <summary>Builds the exception for a failed reply, preferring the server's own message.</summary>
     internal static Db2Exception FromReply(DbReply reply, string operation)

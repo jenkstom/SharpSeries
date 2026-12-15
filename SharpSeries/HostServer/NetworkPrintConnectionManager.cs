@@ -24,7 +24,7 @@ public class NetworkPrintConnectionManager : HostServerSessionBase
     protected override string ServiceName => "as-netprt";
     protected override int FallbackPort => 8474;
 
-    private uint _correlation = 10;
+    private int _correlation = 10;
 
     /// <summary>The CCSID the server uses for text attributes (37 until the server says otherwise).</summary>
     public int ServerCcsid { get; private set; } = 37;
@@ -203,5 +203,5 @@ public class NetworkPrintConnectionManager : HostServerSessionBase
         };
     }
 
-    private uint NextCorrelation() => Interlocked.Increment(ref _correlation);
+    private uint NextCorrelation() => (uint)Interlocked.Increment(ref _correlation);
 }

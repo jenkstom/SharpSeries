@@ -210,7 +210,7 @@ Db2Logger.LogAction = (level, message) => Console.WriteLine($"[{level}] {message
 
 ## Requirements
 
-- **.NET 10.0+**
+- **.NET 10 or .NET 8**, or anything that runs **.NET Standard 2.0** (.NET Framework 4.6.2+, Mono, Unity). The .NET Standard build lacks `Db2Batch`, `DateOnly`/`TimeOnly` and TCP keep-alive timing: see the User Guide.
 - **IBM i** system with host servers accessible (port 449 for the server mapper; typically port 8471 for the database host server and 8472 for the data queue host server)
 
 ## Documentation

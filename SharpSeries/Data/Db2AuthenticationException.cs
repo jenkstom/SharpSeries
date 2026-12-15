@@ -59,7 +59,11 @@ public sealed class Db2AuthenticationException : DbException
     public int ReturnCode { get; }
 
     /// <summary>"28000": invalid authorization specification.</summary>
+#if NET
     public override string? SqlState => "28000";
+#else
+    public string? SqlState => "28000";
+#endif
 
     /// <summary>Maps a start-server or seed-exchange return code, as JTOpen's AS400ImplRemote.returnSecurityException does.</summary>
     internal static Db2AuthenticationException FromReturnCode(int returnCode, string user)

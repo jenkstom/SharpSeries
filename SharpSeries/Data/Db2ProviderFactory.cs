@@ -40,14 +40,24 @@ public sealed class Db2ProviderFactory : DbProviderFactory
     /// </summary>
     public override DbConnectionStringBuilder CreateConnectionStringBuilder() => new Db2ConnectionStringBuilder();
 
+#if NET
     /// <summary>Batches are supported (<see cref="Db2Batch"/>).</summary>
     public override bool CanCreateBatch => true;
+#endif
 
     /// <summary>Data adapters are supported.</summary>
+#if NET
     public override bool CanCreateDataAdapter => true;
+#else
+    public bool CanCreateDataAdapter => true;
+#endif
 
     /// <summary>Command builders are supported.</summary>
+#if NET
     public override bool CanCreateCommandBuilder => true;
+#else
+    public bool CanCreateCommandBuilder => true;
+#endif
 
     /// <summary>Creates a <see cref="Db2DataAdapter"/>.</summary>
     public override DbDataAdapter CreateDataAdapter() => new Db2DataAdapter();
@@ -55,9 +65,11 @@ public sealed class Db2ProviderFactory : DbProviderFactory
     /// <summary>Creates a <see cref="Db2CommandBuilder"/>.</summary>
     public override DbCommandBuilder CreateCommandBuilder() => new Db2CommandBuilder();
 
+#if NET
     /// <summary>Returns a new <see cref="Db2Batch"/>.</summary>
     public override DbBatch CreateBatch() => new Db2Batch();
 
     /// <summary>Returns a new <see cref="Db2BatchCommand"/>.</summary>
     public override DbBatchCommand CreateBatchCommand() => new Db2BatchCommand();
+#endif
 }

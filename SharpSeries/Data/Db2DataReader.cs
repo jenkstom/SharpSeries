@@ -12,7 +12,19 @@ namespace SharpSeries.Data;
 /// This class parses the raw network data returned by the database host server into .NET types.
 /// </summary>
 public class Db2DataReader : DbDataReader
+#if !NET
+    , IAsyncDisposable
+#endif
 {
+#if !NET
+    /// <summary>Disposes the object; on .NET Standard 2.0 the base class has no asynchronous disposal.</summary>
+    public virtual ValueTask DisposeAsync()
+    {
+        Dispose();
+        return default;
+    }
+#endif
+
     private bool _isClosed;
     private int _recordsAffected = -1; // -1 indicates a SELECT statement, as required by ADO.NET
     private QueryResult _result;
