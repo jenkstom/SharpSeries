@@ -5,6 +5,7 @@ using System.Numerics;
 using SharpSeries.Data;
 using SharpSeries.DataQueues;
 using SharpSeries.Logging;
+using SharpSeries.Printing;
 using SharpSeries.Types;
 
 var argList = args.ToList();
@@ -507,6 +508,44 @@ Add("dtaq", "writes and reads a data queue", () =>
         using var c = Open();
         TryExec(c, $"CALL QSYS2.QCMDEXC('DLTDTAQ DTAQ({lib}/SSLTDQ)')");
     }
+});
+
+Add("spool", "creates a spooled file, lists, reads, holds, releases and deletes it", () =>
+{
+    // Tag the file with unique user data so only the spooled file made here is touched.
+    string tag = "SSLT" + Random.Shared.Next(100000, 999999);
+    using (var c = Open())
+    {
+        Exec(c, $"CALL QSYS2.QCMDEXC('OVRPRTF FILE(QPRTLIBL) USRDTA({tag}) OVRSCOPE(*JOB)')");
+        try { Exec(c, "CALL QSYS2.QCMDEXC('DSPLIBL OUTPUT(*PRINT)')"); }
+        finally { TryExec(c, "CALL QSYS2.QCMDEXC('DLTOVR FILE(QPRTLIBL) LVL(*JOB)')"); }
+    }
+    using var sp = new SpooledFileConnection(Cs());
+    try { sp.OpenAsync().GetAwaiter().GetResult(); }
+    catch (IOException ex) { throw new Skip($"the network print server dropped the connection: {ex.Message}"); }
+    var mine = sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult();
+    Equal(1, mine.Count, $"spooled files with user data {tag}");
+    var f = mine[0];
+    Console.WriteLine($"    {f} status {f.Status}, {f.Pages} page(s), queue {f.OutputQueueLibrary}/{f.OutputQueue}, created {f.CreatedAt}");
+    try
+    {
+        Equal("QPRTLIBL", f.Name, "spooled file name");
+        Equal(tag, f.UserData, "user data");
+        Check(f.CreatedAt != null, "creation time is reported");
+        var data = sp.ReadAllBytesAsync(f).GetAwaiter().GetResult();
+        var lines = SpooledFiles.ScsToLines(data, sp.ServerCcsid);
+        Console.WriteLine($"    read {data.Length} bytes, {lines.Count} lines; first: {lines.FirstOrDefault(l => l.Trim().Length > 0)?.Trim()}");
+        Check(lines.Any(l => l.Contains(lib)), $"the library list printout mentions {lib}");
+        sp.HoldAsync(f).GetAwaiter().GetResult();
+        Equal("*HELD", sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult().Single().Status, "status after hold");
+        sp.ReleaseAsync(f).GetAwaiter().GetResult();
+        Check(sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult().Single().Status != "*HELD", "status after release");
+    }
+    finally
+    {
+        sp.DeleteAsync(f).GetAwaiter().GetResult();
+    }
+    Equal(0, sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult().Count, "spooled files left after delete");
 });
 
 // ---------------------------------------------------------------------------
