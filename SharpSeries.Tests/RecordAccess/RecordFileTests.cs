@@ -208,7 +208,8 @@ public class RecordFileTests
     private static byte[] Opnfb()
     {
         var f = new byte[100];
-        BinaryPrimitives.WriteInt32BigEndian(f.AsSpan(31), 30);
+        BinaryPrimitives.WriteUInt16BigEndian(f.AsSpan(31), 30);      // record length (2 bytes)
+        BinaryPrimitives.WriteInt32BigEndian(f.AsSpan(33), 4096);     // input buffer length, which follows it
         BinaryPrimitives.WriteInt32BigEndian(f.AsSpan(43), 2);
         BinaryPrimitives.WriteUInt16BigEndian(f.AsSpan(61), 1);
         BinaryPrimitives.WriteUInt16BigEndian(f.AsSpan(63), RecordIncrement);

@@ -101,6 +101,7 @@ public sealed class MessageQueue
 {
     private const int ReceiverLength = 5120;
     private readonly CommandConnection _connection;
+    private (string Name, string Library)? _resolved;
 
     /// <summary>Refers to message queue <paramref name="library"/>/<paramref name="name"/>.</summary>
     public MessageQueue(CommandConnection connection, string library, string name)
@@ -166,12 +167,13 @@ public sealed class MessageQueue
     {
         if (key != null && key.Length != 4) throw new ArgumentException("A message key is 4 bytes.", nameof(key));
         int ccsid = await ApiCall.JobCcsidAsync(_connection, cancellationToken).ConfigureAwait(false);
+        var (name, library) = await ResolveAsync(ccsid, cancellationToken).ConfigureAwait(false);
         var result = await ApiCall.CallAsync(_connection, "QMHRCVM",
         [
             ProgramParameter.Output(ReceiverLength),
             ProgramParameter.Input(HostData.Int32(ReceiverLength)),
             ProgramParameter.Input(HostData.Text("RCVM0200", 8, ccsid)),
-            ProgramParameter.Input(HostData.QualifiedName(Name, Library, ccsid)),
+            ProgramParameter.Input(HostData.QualifiedName(name, library, ccsid)),
             ProgramParameter.Input(HostData.Text(SelectionValue(selection), 10, ccsid)),
             ProgramParameter.Input(key ?? HostData.Text("", 4, ccsid)),
             ProgramParameter.Input(HostData.Int32(waitSeconds)),
@@ -179,6 +181,31 @@ public sealed class MessageQueue
             ApiCall.ErrorCode(),
         ], cancellationToken).ConfigureAwait(false);
         return ParseRcvm0200(result.GetOutput(0), ccsid);
+    }
+
+    /// <summary>
+    /// The queue's real name and library. QMHSNDM accepts library *USER for a user's message
+    /// queue, but QMHRCVM does not, so for *USER the queue named in the user profile is looked
+    /// up with QSYRUSRI USRI0300 (as JTOpen's MessageQueue does for CURRENT).
+    /// </summary>
+    private async Task<(string Name, string Library)> ResolveAsync(int ccsid, CancellationToken cancellationToken)
+    {
+        if (Library != "*USER") return (Name, Library);
+        if (_resolved is { } known) return known;
+        const int length = 1024;
+        var result = await ApiCall.CallAsync(_connection, "QSYRUSRI",
+        [
+            ProgramParameter.Output(length),
+            ProgramParameter.Input(HostData.Int32(length)),
+            ProgramParameter.Input(HostData.Text("USRI0300", 8, ccsid)),
+            ProgramParameter.Input(HostData.Text(Name, 10, ccsid)),
+            ApiCall.ErrorCode(),
+        ], cancellationToken).ConfigureAwait(false);
+        byte[] r = result.GetOutput(0);
+        string name = HostData.ReadText(r, 324, 10, ccsid).Trim();
+        string library = HostData.ReadText(r, 334, 10, ccsid).Trim();
+        _resolved = name.Length > 0 && library.Length > 0 ? (name, library) : (Name, "QUSRSYS");
+        return _resolved.Value;
     }
 
     private static string SelectionValue(MessageSelection selection) => selection switch

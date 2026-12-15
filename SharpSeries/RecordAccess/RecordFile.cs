@@ -172,7 +172,7 @@ public sealed class RecordFile : IAsyncDisposable, IDisposable
         var opnfb = DdmSession.Expect(reply, DdmProtocol.S38OPNFB, $"Open {Library}/{FileName}");
         // S38OPNFB offsets (JTOpen DDMS38OpenFeedback, less the 10-byte DSS + LL/CP prefix).
         if (opnfb.Length < 82) throw new RecordAccessException("The DDM server sent a short open feedback area.");
-        int recordLength = BinaryPrimitives.ReadInt32BigEndian(opnfb.AsSpan(31));
+        int recordLength = BinaryPrimitives.ReadUInt16BigEndian(opnfb.AsSpan(31));
         RecordCountAtOpen = BinaryPrimitives.ReadInt32BigEndian(opnfb.AsSpan(43));
         _recordIncrement = BinaryPrimitives.ReadUInt16BigEndian(opnfb.AsSpan(63));
         _nullCapable = (opnfb[79] & 0x40) != 0;

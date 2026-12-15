@@ -143,15 +143,15 @@ public class CommandConnectionTests
                 BinaryPrimitives.WriteInt32BigEndian(receiver, 1);
                 BinaryPrimitives.WriteInt32BigEndian(receiver.AsSpan(4), 8);
                 Ebcdic("QDATE     C ").CopyTo(receiver, 8);
-                BinaryPrimitives.WriteInt32BigEndian(receiver.AsSpan(20), 6);
-                Ebcdic("121426").CopyTo(receiver, 24);
-                return Reply(0x8003, 0, Concat([0, 0], Int32(12 + 30), Int16(0x1103), Int32(16384), Int16(12), receiver.AsSpan(0, 30).ToArray()));
+                BinaryPrimitives.WriteInt32BigEndian(receiver.AsSpan(20), 7);
+                Ebcdic("1261214").CopyTo(receiver, 24);
+                return Reply(0x8003, 0, Concat([0, 0], Int32(12 + 31), Int16(0x1103), Int32(16384), Int16(12), receiver.AsSpan(0, 31).ToArray()));
             },
         };
         await using var conn = new CommandConnection(server.ConnectionString);
 
         var value = await SystemValues.GetAsync(conn, "qdate");
-        Assert.Equal(("QDATE", true, "121426"), (value.Name, value.IsCharacter, value.Text));
+        Assert.Equal(("QDATE", true, "1261214"), (value.Name, value.IsCharacter, value.Text));
         byte[] request = server.CommandRequests.Single();
         Assert.Equal(Ebcdic("QWCRSVAL  QSYS      "), request.AsSpan(20, 20).ToArray());
     }

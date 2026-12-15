@@ -832,7 +832,7 @@ The namespace `SharpSeries.SystemApi` wraps common APIs. A failed API throws
 ```csharp
 using SharpSeries.SystemApi;
 
-SystemValue date = await SystemValues.GetAsync(cmd, "QDATE");       // QWCRSVAL; .Text or .Integer
+SystemValue date = await SystemValues.GetAsync(cmd, "QDATE");       // QWCRSVAL; .Text or .Integer (QDATE is CYYMMDD)
 JobInfo job = await JobInfo.GetCurrentAsync(cmd);                   // QUSRJOBI JOBI0100: 123456/QUSER/QZRCSRVS
 
 var queue = MessageQueue.ForCurrentUser(cmd);                       // or new MessageQueue(cmd, "MYLIB", "MYMSGQ")

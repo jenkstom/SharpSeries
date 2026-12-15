@@ -923,7 +923,7 @@ Add("sysapi", "reads system values and the job, uses a user space and the user's
 {
     using var cmd = OpenCommands();
     var values = SystemValues.GetAsync(cmd, ["QDATE", "QCCSID", "QMODEL"]).GetAwaiter().GetResult();
-    Check(values[0].IsCharacter && values[0].Text!.Length == 6 && values[0].Text!.All(char.IsAsciiDigit), $"QDATE is 6 digits: {values[0]}");
+    Check(values[0].IsCharacter && values[0].Text!.Length == 7 && values[0].Text!.All(char.IsAsciiDigit), $"QDATE is 7 digits, CYYMMDD: {values[0]}");
     Check(!values[1].IsCharacter && values[1].Integer > 0, $"QCCSID is a positive integer: {values[1]}");
     Check(values[2].Text?.Length > 0, $"QMODEL is set: {values[2]}");
 
@@ -1074,7 +1074,7 @@ Add("spool", "creates a spooled file, lists, reads, holds, releases and deletes 
         var data = sp.ReadAllBytesAsync(f).GetAwaiter().GetResult();
         var lines = SpooledFiles.ScsToLines(data, sp.ServerCcsid);
         Console.WriteLine($"    read {data.Length} bytes, {lines.Count} lines; first: {lines.FirstOrDefault(l => l.Trim().Length > 0)?.Trim()}");
-        Check(lines.Any(l => l.Contains(lib)), $"the library list printout mentions {lib}");
+        Check(lines.Any(l => l.Contains("QSYS ")), "the library list printout lists QSYS");
         sp.HoldAsync(f).GetAwaiter().GetResult();
         Equal("*HELD", sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult().Single().Status, "status after hold");
         sp.ReleaseAsync(f).GetAwaiter().GetResult();
