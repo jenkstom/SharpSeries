@@ -75,6 +75,18 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
     }
 
     /// <summary>
+    /// The current multi-factor authentication code (TOTP), for a server where MFA is on
+    /// (IBM i 7.6): sent at sign-on when the server asks for one. Each new server session
+    /// signs on again, so a code that has since expired makes later sign-ons fail; keep
+    /// one connection open, or supply a fresh code. Key: <c>Additional Authentication Factor</c>.
+    /// </summary>
+    public string AdditionalAuthenticationFactor
+    {
+        get => TryGetValue("Additional Authentication Factor", out var v) ? v?.ToString() ?? "" : "";
+        set => this["Additional Authentication Factor"] = value;
+    }
+
+    /// <summary>
     /// The naming convention: "SQL" (the default; SCHEMA.TABLE) or "System" (LIBRARY/FILE,
     /// with unqualified names resolved through the job's library list).
     /// </summary>
@@ -138,6 +150,7 @@ public class Db2ConnectionStringBuilder : DbConnectionStringBuilder
                 LobThreshold = LobThreshold,
                 ReadOnly = ReadOnly,
                 Tls = TlsOptions,
+                AdditionalAuthenticationFactor = AdditionalAuthenticationFactor.Length > 0 ? AdditionalAuthenticationFactor : null,
                 Package = SqlPackage,
                 PackageCriteriaSelect = string.Equals(PackageCriteria.Trim(), "select", StringComparison.OrdinalIgnoreCase),
             };

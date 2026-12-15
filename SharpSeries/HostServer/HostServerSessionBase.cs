@@ -9,6 +9,8 @@ using System.Buffers.Binary;
 using SharpSeries.Encoding;
 using SharpSeries.Logging;
 using SharpSeries.Network;
+using SharpSeries.Security;
+using SharpSeries.Data;
 
 namespace SharpSeries.HostServer;
 
@@ -101,6 +103,12 @@ public abstract class HostServerSessionBase
     /// </summary>
     public TlsOptions? Tls { get; set; }
 
+    /// <summary>
+    /// The multi-factor authentication code (a TOTP code) sent at sign-on when the server
+    /// asks for one; null for none. Set before connecting.
+    /// </summary>
+    public string? AdditionalAuthenticationFactor { get; set; }
+
     /// <summary>True when the session's connection is encrypted.</summary>
     public bool IsEncrypted => _stream?.IsEncrypted == true;
 
@@ -147,33 +155,35 @@ public abstract class HostServerSessionBase
             throw new InvalidDataException($"Seed exchange reply is too short ({reply7001.Length} bytes).");
         int seedRc = BinaryPrimitives.ReadInt32BigEndian(reply7001.AsSpan(20, 4));
         if (seedRc != 0)
-            throw new InvalidOperationException($"Host Server rejected the seed exchange. Return code: 0x{seedRc:X8}");
+            throw Db2AuthenticationException.FromReturnCode(seedRc, PasswordSubstitute.PadUser(user).TrimEnd());
 
-        // The server tells us its maximum supported authentication level (DES vs SHA-1)
+        // The server attributes byte is its password level (QPWDLVL): 0-1 DES, 2-3 SHA-1,
+        // 4 SHA-512. A 0x112E parameter with 1 at +6 says multi-factor authentication is on.
         int passwordLevel = reply7001[5];
-        // Extract the server's 8-byte seed from the packet body
         Array.Copy(reply7001, 24, _serverSeed, 0, 8);
-        Db2Logger.Debug($"[{GetType().Name}] Server password level: {passwordLevel}");
+        bool mfa = FindCodePoint(reply7001, 32, 0x112E) is int at && at + 6 < reply7001.Length && reply7001[at + 6] == 1;
+        Db2Logger.Debug($"[{GetType().Name}] Server password level: {passwordLevel}{(mfa ? ", multi-factor authentication on" : "")}");
 
-        // 4. Handshake Step 2: Start Server Challenge
-        // Send the hashed credentials back to the server.
+        // 4. Handshake Step 2: Start Server, with the password substitute.
         Db2Logger.Debug($"[{GetType().Name}] Performing Step 2: Start Server Challenge (0x7002)");
-        await SendStartServerChallengeAsync(user, password, _clientSeed, _serverSeed, passwordLevel, cancellationToken).ConfigureAwait(false);
+        string? factor = string.IsNullOrEmpty(AdditionalAuthenticationFactor) ? null : AdditionalAuthenticationFactor;
+        byte[] request = BuildStartServerRequest(ServerId, user, password, _clientSeed, _serverSeed, passwordLevel, mfa ? factor : null);
+        // Never dumped to the log: the substitute can be attacked offline.
+        await SendPacketAsync(request, cancellationToken, redact: true).ConfigureAwait(false);
 
-        // Wait for the final authentication reply
         var reply2800 = await ReceiveReplyWithBodyAsync(StartServerReplyId, cancellationToken).ConfigureAwait(false);
-
-        // Check for valid response envelope
         if (reply2800 == null || reply2800.Length < 24)
-        {
-            throw new InvalidOperationException("Host Server dropped connection. Invalid password or User ID.");
-        }
+            throw new Db2AuthenticationException(Db2AuthenticationFailure.Other, "The host server closed the connection during sign-on.");
 
-        // Inspect the Return Code mapped at byte 20. 0 means success.
         int returnCode = BinaryPrimitives.ReadInt32BigEndian(reply2800.AsSpan(20, 4));
         if (returnCode != 0)
         {
-            throw new InvalidOperationException($"Authentication failed. Server Return Code: {returnCode}");
+            IsBroken = true;
+            var error = Db2AuthenticationException.FromReturnCode(returnCode, PasswordSubstitute.PadUser(user).TrimEnd());
+            if (mfa && factor == null && error.Reason is not (Db2AuthenticationFailure.UserIdUnknown or Db2AuthenticationFailure.UserIdDisabled))
+                throw new Db2AuthenticationException(Db2AuthenticationFailure.AdditionalFactorRequired,
+                    $"The server uses multi-factor authentication: set Additional Authentication Factor to the current code. {error.Message}", returnCode);
+            throw error;
         }
 
         Db2Logger.Info($"[{GetType().Name}] Connection and Authentication successful over Host Server protocol ({ServiceName}).");
@@ -244,111 +254,79 @@ public abstract class HostServerSessionBase
         await SendPacketAsync(packet, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Computes the authentication token (DES or SHA1) and sends the 0x7002 Login Challenge packet.
-    /// </summary>
-    private async Task SendStartServerChallengeAsync(string user, string password, byte[] clientSeed, byte[] serverSeed, int passwordLevel, CancellationToken cancellationToken)
+    /// <summary>The offset of code point <paramref name="codePoint"/> in an LL/CP list from <paramref name="start"/>, or null.</summary>
+    private static int? FindCodePoint(byte[] packet, int start, ushort codePoint)
     {
-        // 1. Prepare User ID (Attribute 0x1104)
-        // IBM specifically requires UserID to be exactly 10 characters long, padded with spaces, and upper-cased
-        string paddedUser = (user.ToUpperInvariant() + "          ").Substring(0, 10);
-        byte[] userEbcdicBytes = CcsidConverter.GetBytes(37, paddedUser);
-
-        byte[] passHash;
-        int encryptionType = 3; // 3 implies SHA-1, 1 implies DES
-
-        // Determine encryption method requested by server profile
-        if (passwordLevel <= 1)
+        int offset = start;
+        while (offset + 6 <= packet.Length)
         {
-            // --- Legacy DES Encryption Process ---
-            encryptionType = 1;
-
-            // Passwords must be max 10 length, uppercase.
-            string upperPassword = password.ToUpperInvariant();
-            if (upperPassword.Length > 10) upperPassword = upperPassword.Substring(0, 10);
-
-            // Legacy nuance: if password starts with a number, prepend 'Q'
-            if (upperPassword.Length > 0 && char.IsDigit(upperPassword[0]))
-            {
-                upperPassword = "Q" + upperPassword;
-            }
-            if (upperPassword.Length > 10) upperPassword = upperPassword.Substring(0, 10);
-
-            string paddedPass = (upperPassword + "          ").Substring(0, 10);
-            byte[] passEbcdicBytes = CcsidConverter.GetBytes(37, paddedPass);
-
-            // Delegate to the legacy DES routines ported from JTOpen
-            passHash = SharpSeries.Security.DesPasswordEncryptor.EncryptPasswordDES(userEbcdicBytes, passEbcdicBytes, clientSeed, serverSeed);
+            int ll = BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(offset, 4));
+            if (BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(offset + 4, 2)) == codePoint) return offset;
+            if (ll < 6) return null;
+            offset += ll;
         }
-        else
+        return null;
+    }
+
+    /// <summary>
+    /// Builds the 0x7002 start-server request (JTOpen AS400StrSvrDS): the encryption type,
+    /// the password substitute (0x1105), the user ID (0x1104) and, when given, the
+    /// additional authentication factor in UTF-8 (0x112F).
+    /// </summary>
+    internal static byte[] BuildStartServerRequest(ushort serverId, string user, string password, byte[] clientSeed, byte[] serverSeed,
+        int passwordLevel, string? additionalFactor)
+    {
+        string upperUser = user.Trim().ToUpperInvariant();
+        if (upperUser.Length == 0 || upperUser.Length > 10)
+            throw new Db2AuthenticationException(Db2AuthenticationFailure.UserIdNotValid, "The user ID must be 1 to 10 characters.");
+        if (password.Length == 0)
+            throw new Db2AuthenticationException(Db2AuthenticationFailure.PasswordNotValid, "The password is empty.");
+        if (passwordLevel >= 2 && password[0] == '*')
+            throw new Db2AuthenticationException(Db2AuthenticationFailure.PasswordNotValid, "A password cannot begin with '*'.");
+
+        byte encryptionType;
+        byte[] substitute;
+        try
         {
-            // --- Modern SHA-1 Encryption Process ---
-            encryptionType = 3;
-
-            // Both IDs and Passwords must be encoded as strict UTF-16 Big Endian for SHA-1 hash inputs
-            byte[] userHashBytes = System.Text.Encoding.BigEndianUnicode.GetBytes(paddedUser);
-            byte[] passBytes = System.Text.Encoding.BigEndianUnicode.GetBytes(password.TrimEnd()); // Note: No padding on password
-
-            // Sequence seed required for standard host server hash
-            byte[] sequence = { 0, 0, 0, 0, 0, 0, 0, 1 };
-
-            // Perform the multi-stage hashing sequence defined by the host server spec
-            using (var sha1 = System.Security.Cryptography.SHA1.Create())
-            {
-                var tokenInput = new byte[userHashBytes.Length + passBytes.Length];
-                Array.Copy(userHashBytes, 0, tokenInput, 0, userHashBytes.Length);
-                Array.Copy(passBytes, 0, tokenInput, userHashBytes.Length, passBytes.Length);
-                byte[] token = sha1.ComputeHash(tokenInput); // First phase token
-
-                // Combine first phase token with connection seeds
-                var subInput = new byte[token.Length + serverSeed.Length + clientSeed.Length + userHashBytes.Length + sequence.Length];
-                int pos = 0;
-                Array.Copy(token, 0, subInput, pos, token.Length); pos += token.Length;
-                Array.Copy(serverSeed, 0, subInput, pos, serverSeed.Length); pos += serverSeed.Length;
-                Array.Copy(clientSeed, 0, subInput, pos, clientSeed.Length); pos += clientSeed.Length;
-                Array.Copy(userHashBytes, 0, subInput, pos, userHashBytes.Length); pos += userHashBytes.Length;
-                Array.Copy(sequence, 0, subInput, pos, sequence.Length);
-
-                passHash = sha1.ComputeHash(subInput); // Final authentication token
-            }
+            (encryptionType, substitute) = PasswordSubstitute.For(passwordLevel, upperUser, password, clientSeed, serverSeed);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new Db2AuthenticationException(Db2AuthenticationFailure.PasswordNotValid, ex.Message);
         }
 
-        // Format the structured logical lengths
-        int userAttrLen = 6 + userEbcdicBytes.Length;
-        int passAttrLen = 6 + passHash.Length;
-        int totalLength = 20 + 2 + userAttrLen + passAttrLen;
-
-        byte[] packet = new byte[totalLength];
-
-        // --- Standard 20-Byte Host Server Packet Header ---
-        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(0), (uint)totalLength);
-        packet[4] = 2; // Client Attributes
-        packet[5] = 0; // Server Attributes
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(6), ServerId);
-        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(8), 0); // Instance
-        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(12), 2); // Correlator
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(16), 2); // Payload Len indicator
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(18), 0x7002); // ID: Request authentication
-
-        // Header flags
-        packet[20] = (byte)encryptionType;
-        packet[21] = 1; // Explicitly map a reply receipt
+        byte[] userBytes = CcsidConverter.GetBytes(37, PasswordSubstitute.PadUser(upperUser));
+        byte[] factor = additionalFactor == null ? Array.Empty<byte>() : System.Text.Encoding.UTF8.GetBytes(additionalFactor);
+        int length = 22 + 6 + substitute.Length + 6 + userBytes.Length + (factor.Length > 0 ? 10 + factor.Length : 0);
+        byte[] packet = new byte[length];
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(0), (uint)length);
+        packet[4] = 2; // client attributes: send the job information back
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(6), serverId);
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(12), 2); // correlation
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(16), 2); // template length
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(18), 0x7002);
+        packet[20] = encryptionType;
+        packet[21] = 1; // send a reply
 
         int offset = 22;
-
-        // --- Packet Attribute Structure: 0x1105 Password block ---
-        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(offset), (uint)passAttrLen);
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(offset), (uint)(6 + substitute.Length));
         BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset + 4), 0x1105);
-        Array.Copy(passHash, 0, packet, offset + 6, passHash.Length);
-        offset += passAttrLen;
+        substitute.CopyTo(packet, offset + 6);
+        offset += 6 + substitute.Length;
 
-        // --- Packet Attribute Structure: 0x1104 User ID block ---
-        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(offset), (uint)userAttrLen);
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(offset), (uint)(6 + userBytes.Length));
         BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset + 4), 0x1104);
-        Array.Copy(userEbcdicBytes, 0, packet, offset + 6, userEbcdicBytes.Length);
+        userBytes.CopyTo(packet, offset + 6);
+        offset += 6 + userBytes.Length;
 
-        // Never dumped to the log: the token can be attacked offline.
-        await SendPacketAsync(packet, cancellationToken, redact: true).ConfigureAwait(false);
+        if (factor.Length > 0)
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(offset), (uint)(10 + factor.Length));
+            BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset + 4), 0x112F);
+            BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(offset + 6), 1208);
+            factor.CopyTo(packet, offset + 10);
+        }
+        return packet;
     }
 
     /// <summary>

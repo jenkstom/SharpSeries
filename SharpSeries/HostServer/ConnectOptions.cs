@@ -35,6 +35,9 @@ public sealed record ConnectOptions(bool SystemNaming = false, string? DefaultSc
     /// <summary>Whether communication with the server is encrypted with TLS; null for none.</summary>
     public TlsOptions? Tls { get; init; }
 
+    /// <summary>The multi-factor authentication code sent at sign-on when the server asks; null for none.</summary>
+    public string? AdditionalAuthenticationFactor { get; init; }
+
     /// <summary>Libraries added to the server job's library list at connect; null for none.</summary>
     public LibraryList? Libraries { get; init; }
 }

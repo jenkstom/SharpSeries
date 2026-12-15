@@ -98,7 +98,12 @@ public sealed class DataQueueConnection : IDisposable
 
         async Task<DataQueueConnectionManager> CreateAsync(CancellationToken ct)
         {
-            var session = new DataQueueConnectionManager { Port = b.Port, Tls = b.TlsOptions };
+            var session = new DataQueueConnectionManager
+            {
+                Port = b.Port,
+                Tls = b.TlsOptions,
+                AdditionalAuthenticationFactor = b.AdditionalAuthenticationFactor is { Length: > 0 } f ? f : null,
+            };
             try
             {
                 await session.ConnectAndAuthenticateAsync(b.Server, b.UserID, b.Password, ct).ConfigureAwait(false);

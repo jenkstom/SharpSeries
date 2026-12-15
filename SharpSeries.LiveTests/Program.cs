@@ -75,6 +75,23 @@ void Add(string name, string about, Action run) => checks.Add((name, about, run)
 
 // ---------------------------------------------------------------------------
 
+Add("signon", "an unknown user profile fails with a typed authentication error", () =>
+{
+    // A profile that does not exist: nothing can be locked out by trying it.
+    using var c = new Db2Connection($"Server={system};User ID=SSLTNOUSR;Password=Wrong123;Pooling=false");
+    try
+    {
+        c.Open();
+        throw new CheckFailed("signed on as a profile that does not exist");
+    }
+    catch (Db2AuthenticationException ex)
+    {
+        Console.WriteLine($"    {ex.Reason}: {ex.Message}");
+        Check(ex.Reason is Db2AuthenticationFailure.UserIdUnknown or Db2AuthenticationFailure.PasswordIncorrect, $"reason {ex.Reason}");
+        Equal("28000", ex.SqlState, "SQLSTATE");
+    }
+});
+
 Add("connect", "signs on, reports the release, reads many rows across fetch blocks", () =>
 {
     using var c = Open();

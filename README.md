@@ -21,6 +21,7 @@ SharpSeries speaks the IBM i database host server protocol (the one JTOpen and I
 - **Prepared statements** — `Prepare()` keeps the statement on the server, so each later run is one round trip
 - **Detailed errors** — `Db2Exception` with SQLSTATE, SQLCODE, message ID and the server's message text
 - **All the data types** — including BLOB, CLOB, DBCLOB and XML (inline or through locators) and DECIMAL/DECFLOAT values beyond .NET `decimal` (`Db2Decimal`)
+- **Sign-on at every password level** — DES, SHA-1 and SHA-512 (QPWDLVL 4) password substitutes, multi-factor codes, and `Db2AuthenticationException` saying why a sign-on failed
 - **TLS** — encrypted connections on the host servers' secure ports
 - **Connection pooling** — built-in connection pool for high-throughput workloads; sessions whose state a statement changed are not reused
 - **Extended dynamic** — optional SQL package support, as in JTOpen

@@ -41,7 +41,8 @@ The `Db2Connection` uses standard ADO.NET connection strings. The following para
 | **Default Schema** | Schema for unqualified names. Empty leaves the server default: the user profile's name with SQL naming, the library list with system naming. Upper-cased unless delimited, which the connection string needs in single quotes: `Default Schema='"MyLib"'`. | (empty) |
 | **Libraries** | Libraries for the server job's library list, separated by commas or spaces (JTOpen's "libraries"). Without `*LIBL` the list replaces the user part of the library list; with it, libraries before `*LIBL` go in front of the job's list and the ones after it at the end: `Libraries=APPLIB,*LIBL,UTILLIB`. With SQL naming and no Default Schema, the first library becomes the default schema; a Default Schema not in the list is added at its front. A library that does not exist or is already in the list is skipped with a warning in the log. | (empty) |
 | **User ID** | Your IBM i user profile | (required) |
-| **Password** | Your IBM i password | (required) |
+| **Password** | Your IBM i password or pass-phrase. Works at every password level (QPWDLVL 0–4): DES, SHA-1 or SHA-512 substitutes, as the server asks. | (required) |
+| **Additional Authentication Factor** | The current multi-factor authentication code (TOTP) for a server with MFA on (IBM i 7.6). Sent only when the server asks for one. Every new server session signs on again, so pooled and side sessions opened after the code expires fail: keep a connection open, or give a fresh code. | (empty) |
 | **Naming** | Naming convention: `SQL` (schema.table) or `System` (library/file) | `SQL` |
 | **CCSID** | Character set for data queue entries and keys. SQL ignores it: each result column carries its own CCSID. | `37` (US English) |
 | **Read Only** | Set to `true` to open the connection in read-only mode. `ExecuteNonQuery` is refused, and `ExecuteReader` / `ExecuteScalar` accept only a single SELECT, VALUES or WITH query with no data-change table reference (`FINAL TABLE (INSERT ...)`). CALL is refused. Queries also run under commitment control and are rolled back when the reader closes, which catches most changes made by functions a query calls (see [Read-only connections](#read-only-connections)). | `false` |
@@ -636,6 +637,24 @@ Digital Certificate Manager. Without one, it closes the connection during the TL
 handshake, which shows as "Received an unexpected EOF" or a similar error. The server
 certificate is checked against the `Server` name and the machine's trusted roots;
 `TrustServerCertificate=true` skips that check for test systems.
+
+### Sign-on errors
+
+A refused sign-on throws `Db2AuthenticationException` (a `DbException`, SQLSTATE `28000`).
+`Reason` says why: `PasswordIncorrect`, `PasswordIncorrectNextAttemptDisables`,
+`PasswordExpired`, `UserIdDisabled`, `UserIdUnknown`, `NoPassword`, `AdditionalFactorRequired`,
+`ExitProgramDenied` and others; `ReturnCode` is the server's code, as JTOpen reports it.
+
+```csharp
+try { connection.Open(); }
+catch (Db2AuthenticationException ex) when (ex.Reason == Db2AuthenticationFailure.PasswordExpired)
+{
+    // Ask the user for a new password, change it with CHGPWD, and retry.
+}
+```
+
+Depending on QPWDLVL and system values, the server may report a profile that does not
+exist as an incorrect password, so as not to reveal which profiles exist.
 
 ### Read-only connections
 

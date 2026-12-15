@@ -252,7 +252,11 @@ public class Db2Connection : DbConnection
     }
 
     // A short-lived session for cancel and end-job requests: same server, port and TLS.
-    private SharpSeries.HostServer.ConnectOptions SideSessionOptions => new() { Tls = _connectionStringBuilder.TlsOptions };
+    private SharpSeries.HostServer.ConnectOptions SideSessionOptions => new()
+    {
+        Tls = _connectionStringBuilder.TlsOptions,
+        AdditionalAuthenticationFactor = _connectionStringBuilder.AdditionalAuthenticationFactor is { Length: > 0 } f ? f : null,
+    };
 
     /// <summary>Whether a stuck statement's server job is ended (see <see cref="Db2ConnectionStringBuilder.CancelEndsJob"/>).</summary>
     internal bool CancelEndsJob => _connectionStringBuilder.CancelEndsJob;

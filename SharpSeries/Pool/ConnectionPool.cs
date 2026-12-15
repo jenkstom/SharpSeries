@@ -43,7 +43,7 @@ public static class ConnectionPool
         ConnectOptions? connectOptions = null)
     {
         var options = connectOptions ?? ConnectOptions.Default;
-        var newConnection = new HostServerConnectionManager { Options = options, Tls = options.Tls };
+        var newConnection = new HostServerConnectionManager { Options = options, Tls = options.Tls, AdditionalAuthenticationFactor = options.AdditionalAuthenticationFactor };
         try
         {
             await newConnection.ConnectAndAuthenticateAsync(host, port, user, password, cancellationToken).ConfigureAwait(false);
