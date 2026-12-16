@@ -301,6 +301,9 @@ internal sealed class MixedEbcdicEncoding : EbcdicTableEncoding
     private readonly DoubleByteTable _double;
     private readonly bool _singleByteOverline;
 
+    /// <param name="ccsid">The mixed CCSID this encoding serves.</param>
+    /// <param name="single">The CCSID's single-byte table.</param>
+    /// <param name="double">The CCSID's double-byte table.</param>
     /// <param name="singleByteOverline">
     /// U+203E (overline) is single-byte first (JTOpen does this for 935 and 1388).
     /// </param>

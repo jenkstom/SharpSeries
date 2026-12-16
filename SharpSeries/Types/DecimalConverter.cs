@@ -9,7 +9,7 @@ namespace SharpSeries.Types;
 /// throw <see cref="OverflowException"/> only when the integer part is out of its range.
 /// Invalid digit or sign nibbles throw <see cref="InvalidDataException"/>.
 /// </summary>
-public static class DecimalConverter
+internal static class DecimalConverter
 {
     /// <summary>Parses a packed decimal into a .NET decimal (see <see cref="Db2Decimal.ToDecimal"/>).</summary>
     public static decimal ReadPackedDecimal(ReadOnlySpan<byte> source, int scale) => ReadPackedExact(source, scale).ToDecimal();

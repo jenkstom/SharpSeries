@@ -14,7 +14,7 @@ namespace SharpSeries.Data;
 /// commands run one after another.
 /// </summary>
 /// <remarks>
-/// Only the last command may return rows: <see cref="DbBatch.ExecuteReader()"/> runs the
+/// Only the last command may return rows: <c>ExecuteReader()</c> runs the
 /// others and returns the reader of the last. A blocked insert reports its rows affected
 /// as a whole; each of its commands gets 1 in <see cref="DbBatchCommand.RecordsAffected"/>
 /// when every row was inserted. Outside a transaction a failure stops the batch: commands

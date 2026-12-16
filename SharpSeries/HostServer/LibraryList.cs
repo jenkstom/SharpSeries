@@ -15,7 +15,7 @@ namespace SharpSeries.HostServer;
 /// before it, they are sent in reverse order so the job ends up with them as written.</item>
 /// </list>
 /// </summary>
-public sealed class LibraryList
+internal sealed class LibraryList
 {
     /// <summary>The library names, in the order they are sent.</summary>
     public IReadOnlyList<string> Names { get; }

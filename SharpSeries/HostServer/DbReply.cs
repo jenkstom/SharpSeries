@@ -105,6 +105,10 @@ internal sealed class DbReply
 }
 
 /// <summary>The parts of an SQL communication area the provider reports.</summary>
+/// <param name="SqlCode">SQLCODE: negative for an error, positive for a warning.</param>
+/// <param name="SqlState">The five-character SQLSTATE.</param>
+/// <param name="Tokens">The message replacement tokens (SQLERRMC).</param>
+/// <param name="RowCount">SQLERRD(3): the rows the statement inserted, updated, deleted or fetched.</param>
 /// <param name="ReturnStatus">SQLERRD(1): after a CALL, the procedure's RETURN value.</param>
 /// <param name="ResultSetCount">SQLERRD(2): after a CALL, how many result sets the procedure returned.</param>
 internal sealed record SqlCa(int SqlCode, string SqlState, string Tokens, int RowCount, int ReturnStatus, int ResultSetCount = 0);

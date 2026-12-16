@@ -258,7 +258,7 @@ internal static class DdmProtocol
     }
 
     /// <summary>One object (command, reply or data) from a reply chain.</summary>
-    public readonly record struct DdmObject(ushort CodePoint, byte[] Data);
+    internal readonly record struct DdmObject(ushort CodePoint, byte[] Data);
 
     /// <summary>
     /// Splits a DSS body (after the 6-byte header) into objects. An object whose LL has

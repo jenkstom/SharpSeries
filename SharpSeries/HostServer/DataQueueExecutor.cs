@@ -17,7 +17,7 @@ namespace SharpSeries.HostServer;
 /// data, the key for keyed queues, and the 36-byte sender information block when the
 /// queue was created with SENDERINF(*YES).
 /// </summary>
-public sealed class RawDataQueueEntry
+internal sealed class RawDataQueueEntry
 {
     /// <summary>The entry data bytes (may be empty, never null).</summary>
     public byte[] Data { get; init; } = Array.Empty<byte>();
@@ -40,7 +40,7 @@ public sealed class RawDataQueueEntry
 /// (queue name, library, flags) and optional LLCP data blocks (entry 0x5001, key 0x5002).
 /// This class mirrors the role <see cref="QueryExecutor"/> plays for the SQL protocol.
 /// </summary>
-public static class DataQueueExecutor
+internal static class DataQueueExecutor
 {
     /// <summary>Host-server identifier for the data queue server ("as-dtaq"). See JTOpen AS400Server.getServerId().</summary>
     public const ushort DataQueueServerId = 0xE007;

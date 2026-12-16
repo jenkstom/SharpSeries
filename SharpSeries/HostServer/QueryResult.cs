@@ -1,7 +1,7 @@
 using System.Collections.Generic;
 namespace SharpSeries.HostServer
 {
-    public class QueryResult
+    internal class QueryResult
     {
         public int RowSize;
         public List<ColumnDef> Columns = new();
@@ -68,7 +68,7 @@ namespace SharpSeries.HostServer
     /// <summary>An SQL package (*SQLPKG) the server keeps prepared statements in.</summary>
     internal sealed record SqlPackage(string Name, string Library);
 
-    public class ColumnDef
+    internal class ColumnDef
     {
         public string Name = "";
         public int Type;
@@ -110,7 +110,7 @@ namespace SharpSeries.HostServer
 
     /// <summary>Column attributes from the server's extended column descriptors.</summary>
     [System.Flags]
-    public enum ExtendedColumnFlags
+    internal enum ExtendedColumnFlags
     {
         None = 0,
         Identity = 0x8000,

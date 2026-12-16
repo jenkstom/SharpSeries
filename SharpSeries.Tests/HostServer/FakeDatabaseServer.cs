@@ -39,6 +39,9 @@ internal sealed class FakeDatabaseServer : IDisposable
     /// <summary>Columns described by the prepare reply: one INTEGER column named "N".</summary>
     public const int RowSize = 4;
 
+    /// <summary>The name the data format gives the one column, as the server sends it (blank padding included).</summary>
+    public string ColumnName { get; set; } = "N";
+
     /// <summary>Answers a request before the built-in rules; null falls through to them.</summary>
     public Func<byte[], byte[]?>? Responder { get; set; }
 
@@ -286,10 +289,10 @@ internal sealed class FakeDatabaseServer : IDisposable
         return block;
     }
 
-    /// <summary>0x3805 original data format: one nullable INTEGER column named "N".</summary>
-    private static byte[] FormatBlock()
+    /// <summary>0x3805 original data format: one nullable INTEGER column named <see cref="ColumnName"/>.</summary>
+    private byte[] FormatBlock()
     {
-        byte[] name = CcsidConverter.GetBytes(37, "N");
+        byte[] name = CcsidConverter.GetBytes(37, ColumnName);
         int dataLength = 10 + 54;
         byte[] block = new byte[6 + dataLength];
         BinaryPrimitives.WriteInt32BigEndian(block.AsSpan(0, 4), block.Length);

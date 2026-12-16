@@ -25,7 +25,11 @@ dotnet run --project SharpSeries.LiveTests -- --env path/to/.env
 
 Name checks to run only those (`params lobs`), or `--list` to see them. The program
 prints PASS, FAIL or SKIP for each and exits with the number of failures. A check that
-needs something the server does not offer (a TLS certificate, a working data queue,
-network print or DDM server) reports SKIP with the reason. Objects it creates are dropped at the end.
+needs something the server does not offer (a TLS certificate, or a host server port
+that cannot be reached) reports SKIP with the reason. A host server that accepts the
+connection and then drops it is a FAIL, not a SKIP: run the checks against the IBM i
+itself, not through a proxy or firewall that forwards only some ports (the database
+server alone needs 449, 8471 and 8476; the other checks need 446, 8472, 8473, 8474
+and 8475 too). Objects it creates are dropped at the end.
 
 `SS_TRACE=1` logs every request and reply.

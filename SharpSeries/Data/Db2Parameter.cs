@@ -40,8 +40,11 @@ public sealed class Db2Parameter : DbParameter
     public override DbType DbType { get => _dbType; set => _dbType = value; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether the parameter is input-only, output-only, bidirectional, or a return value.
-    /// Note: Output parameters of stored procedures are not supported in the current implementation.
+    /// Gets or sets whether the parameter is input-only (the default), output-only,
+    /// input/output, or the procedure's <c>RETURN</c> value. Output and input/output
+    /// parameters receive their values when the call returns. A
+    /// <see cref="ParameterDirection.ReturnValue"/> parameter has no <c>?</c> marker; a
+    /// command may have one.
     /// </summary>
     public override ParameterDirection Direction { get => _direction; set => _direction = value; }
 

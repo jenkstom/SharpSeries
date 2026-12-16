@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 
 namespace SharpSeries.Network;
 
-public class HostServerStream : IDisposable
+internal class HostServerStream : IDisposable
 {
     private TcpClient _client;
     private Stream _stream;

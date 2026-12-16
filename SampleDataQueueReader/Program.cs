@@ -65,13 +65,13 @@ namespace SampleDataQueueReader
                     }
                     Console.WriteLine($"  Drained {count} entries.\n");
 
-                    // 3. Peek the oldest entry of the keyed queue without consuming it,
+                    // 3. Peek the entry with the lowest key at or above CUST0001 without consuming it,
                     //    then read entries back by key (GreaterThanOrEqual walks keys in order).
                     var keyedQueue = new KeyedDataQueue(connection, keyedQueueName, library);
                     KeyedDataQueueEntry? peeked = await keyedQueue.PeekAsync("CUST0001", KeySearchType.GreaterThanOrEqual);
                     if (peeked != null)
                     {
-                        Console.WriteLine($"Peeked oldest keyed entry '{peeked.GetKeyString(connection.Ccsid)}': {peeked.GetString(connection.Ccsid)}");
+                        Console.WriteLine($"Peeked lowest keyed entry '{peeked.GetKeyString(connection.Ccsid)}': {peeked.GetString(connection.Ccsid)}");
                     }
 
                     Console.WriteLine($"\nReading keyed entries from {library}/{keyedQueueName}:");
@@ -87,9 +87,7 @@ namespace SampleDataQueueReader
             {
                 Console.WriteLine($"\nData queue error (return code 0x{ex.ReturnCode:X4}, message ID {ex.MessageId ?? "n/a"}):");
                 Console.WriteLine(ex.Message);
-                Console.WriteLine("\nHint: the queues must exist first, e.g.:");
-                Console.WriteLine($"  CRTDTAQ DTAQ({library}/{queueName}) MAXLEN(64000)");
-                Console.WriteLine($"  CRTDTAQ DTAQ({library}/{keyedQueueName}) TYPE(*KEYED) MAXLEN(64000) KEYLEN(8)");
+                Console.WriteLine("\nHint: run SampleDataQueueWriter first; it creates the queues.");
             }
             catch (Exception ex)
             {

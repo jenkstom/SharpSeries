@@ -18,7 +18,7 @@ internal sealed class DbRequest
 {
     /// <summary>ORS bits: what the reply should carry (JTOpen DBBaseRequestDS.ORS_BITMAP_*).</summary>
     [Flags]
-    public enum Ors : uint
+    internal enum Ors : uint
     {
         None = 0,
         ReturnData = 0x80000000,

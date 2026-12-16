@@ -19,7 +19,7 @@ namespace SharpSeries.HostServer
     /// for speaking the host server protocol directly to an IBM i Database Host Server.
     /// This abstracts away the heavy lifting of framing packets and parsing raw hex replies.
     /// </summary>
-    public static class QueryExecutor
+    internal static class QueryExecutor
     {
         /// <summary>Statement types for 0x3812 (JTOpen JDSQLStatement.TYPE_*).</summary>
         public const short StatementTypeOther = 1, StatementTypeSelect = 2, StatementTypeCall = 3;

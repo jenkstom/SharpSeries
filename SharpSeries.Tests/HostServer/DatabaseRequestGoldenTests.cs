@@ -89,15 +89,16 @@ public class DatabaseRequestGoldenTests
     }
 
     [Theory]
-    [InlineData(0, 0, HostServerConnectionManager.BlockEnd.More)]
-    [InlineData(2, 10, HostServerConnectionManager.BlockEnd.More)]          // warning
-    [InlineData(1, 100, HostServerConnectionManager.BlockEnd.Last)]
-    [InlineData(2, 701, HostServerConnectionManager.BlockEnd.Last)]
-    [InlineData(2, 700, HostServerConnectionManager.BlockEnd.LastAndCursorClosed)]
-    [InlineData(2, -204, HostServerConnectionManager.BlockEnd.Error)]
-    public void BlockEndFollowsJtopenReturnCodes(int errorClass, int returnCode, HostServerConnectionManager.BlockEnd expected)
+    // BlockEnd is internal, so a public test method can't take it as a parameter; pass its name.
+    [InlineData(0, 0, "More")]
+    [InlineData(2, 10, "More")]          // warning
+    [InlineData(1, 100, "Last")]
+    [InlineData(2, 701, "Last")]
+    [InlineData(2, 700, "LastAndCursorClosed")]
+    [InlineData(2, -204, "Error")]
+    public void BlockEndFollowsJtopenReturnCodes(int errorClass, int returnCode, string expected)
     {
-        Assert.Equal(expected, HostServerConnectionManager.ClassifyBlockEnd(errorClass, returnCode));
+        Assert.Equal(expected, HostServerConnectionManager.ClassifyBlockEnd(errorClass, returnCode).ToString());
     }
 
     [Theory]

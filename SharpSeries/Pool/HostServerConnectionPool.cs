@@ -8,7 +8,7 @@ namespace SharpSeries.Pool;
 /// <param name="MaxPoolSize">Most sessions open at once for the key, in use or idle.</param>
 /// <param name="AcquireTimeout">How long to wait for a free slot when the pool is full.</param>
 /// <param name="IdleTimeout">Idle sessions older than this are closed instead of reused.</param>
-public sealed record PoolOptions(int MaxPoolSize, TimeSpan AcquireTimeout, TimeSpan IdleTimeout)
+internal sealed record PoolOptions(int MaxPoolSize, TimeSpan AcquireTimeout, TimeSpan IdleTimeout)
 {
     /// <summary>Sessions kept open even when idle: the pool signs them on in the background after first use, and idle ones are not closed below this count.</summary>
     public int MinPoolSize { get; init; }
@@ -33,7 +33,7 @@ public sealed record PoolOptions(int MaxPoolSize, TimeSpan AcquireTimeout, TimeS
 /// most <see cref="PoolOptions.MaxPoolSize"/> sessions; callers wait for a free one up
 /// to <see cref="PoolOptions.AcquireTimeout"/>.
 /// </remarks>
-public static class HostServerConnectionPool<TSession> where TSession : HostServerSessionBase
+internal static class HostServerConnectionPool<TSession> where TSession : HostServerSessionBase
 {
     private sealed class Pool
     {

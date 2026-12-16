@@ -18,7 +18,7 @@ namespace SharpSeries.HostServer;
 /// the client exchanges CCSIDs with the server, as JTOpen's NPConversation does, so text
 /// attributes can be converted. Requests and replies are built by <see cref="NetworkPrintExecutor"/>.
 /// </summary>
-public class NetworkPrintConnectionManager : HostServerSessionBase
+internal class NetworkPrintConnectionManager : HostServerSessionBase
 {
     protected override ushort ServerId => NetworkPrintExecutor.ServerId;
     protected override string ServiceName => "as-netprt";

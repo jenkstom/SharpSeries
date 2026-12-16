@@ -33,14 +33,25 @@ internal sealed class DdmSession : IDisposable
         Db2Logger.Trace($"[DDM] Connecting to {host}:{port}");
         await _stream.ConnectAsync(host, port, tls, ct).ConfigureAwait(false);
 
-        // EXCSAT: the server answers with its own attributes.
-        var reply = await ExchangeAsync(new[] { DdmProtocol.BuildExcsat(NextCorrelation()) }, ct).ConfigureAwait(false);
+        // EXCSAT: the server answers with its own attributes. A connection closed before
+        // this first reply is nearly always a firewall or proxy that accepts the port but
+        // does not forward it, or a DDM server that is not started.
+        List<byte[]> reply;
+        try
+        {
+            reply = await ExchangeAsync(new[] { DdmProtocol.BuildExcsat(NextCorrelation()) }, ct).ConfigureAwait(false);
+        }
+        catch (IOException ex)
+        {
+            throw new IOException($"The DDM server at {host}:{port} closed the connection before its first reply. " +
+                $"Check that port {port} reaches the IBM i (a firewall or proxy may accept it without forwarding it) " +
+                "and that the DDM server is started (STRTCPSVR SERVER(*DDM)).", ex);
+        }
         Expect(reply, DdmProtocol.EXCSATRD, "EXCSAT");
 
         string paddedUser = user.Trim().ToUpperInvariant().PadRight(10)[..10];
         byte[] userEbcdic = CcsidConverter.GetBytes(37, paddedUser);
-        byte[] clientSeed = new byte[8];
-        RandomNumberGenerator.Fill(clientSeed);
+        byte[] clientSeed = NewClientSeed();
 
         // ACCSEC: try the SHA-1 substitute; the server answers with the mechanisms it
         // supports when it wants another (DES on QPWDLVL 0/1 systems).
@@ -54,6 +65,9 @@ internal sealed class DdmSession : IDisposable
             foreach (var (cp, data) in DdmProtocol.ParseParameters(accsecrd))
             {
                 if (cp == DdmProtocol.SECTKN && data.Length >= 8) serverSeed = data.AsSpan(0, 8).ToArray();
+                else if (cp == DdmProtocol.SECCHKCD && data.Length > 0 && data[0] != 0)
+                    throw new RecordAccessException($"The DDM server refused the sign-on request: {SecurityCheckText(data[0])} (security check code 0x{data[0]:X2}).",
+                        codePoint: DdmProtocol.ACCSECRD, securityCheckCode: data[0]);
                 else if (cp == DdmProtocol.SECMEC)
                     for (int i = 0; i + 1 < data.Length; i += 2) offered.Add(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(i)));
             }
@@ -84,8 +98,21 @@ internal sealed class DdmSession : IDisposable
         Db2Logger.Debug($"[DDM] Signed on to {host} with security mechanism {secmec}");
     }
 
+    /// <summary>
+    /// An 8-byte client seed for ACCSEC. The DDM server rejects a seed whose first byte is
+    /// high (0xE7 and up on V7R5: ACCSECRD with SECCHKCD 0x0B, "security token not valid"),
+    /// so the first byte is zero, as in JTOpen, whose seed is the time in milliseconds.
+    /// </summary>
+    internal static byte[] NewClientSeed()
+    {
+        byte[] seed = new byte[8];
+        RandomNumberGenerator.Fill(seed.AsSpan(1));
+        return seed;
+    }
+
     internal static string SecurityCheckText(int code) => code switch
     {
+        0x0B => "the security token is not valid",
         0x0E => "the password has expired",
         0x0F => "the password is not valid",
         0x10 => "the password is missing",

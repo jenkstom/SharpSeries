@@ -13,7 +13,7 @@ namespace SharpSeries.Types;
 /// USA, EUR and JIS layouts are also accepted. Two-digit-year formats (*MDY, *DMY, *YMD,
 /// *JUL) are refused: the century cannot be known.
 /// </remarks>
-public static class DateTimeConverter
+internal static class DateTimeConverter
 {
     private static readonly string[] DateFormats = { "yyyy-MM-dd", "MM/dd/yyyy", "dd.MM.yyyy" };
 

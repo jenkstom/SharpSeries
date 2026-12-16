@@ -15,7 +15,7 @@ namespace SharpSeries.HostServer;
 /// service "as-rmtcmd"): sign-on from <see cref="HostServerSessionBase"/>, then the
 /// exchange attributes handshake, then run command and call program requests.
 /// </summary>
-public class RemoteCommandConnectionManager : HostServerSessionBase
+internal class RemoteCommandConnectionManager : HostServerSessionBase
 {
     protected override ushort ServerId => RemoteCommandExecutor.RemoteCommandServerId;
     protected override string ServiceName => "as-rmtcmd";

@@ -24,6 +24,10 @@ public readonly struct Db2Decimal : IEquatable<Db2Decimal>, IFormattable
     /// <summary>True for a negative value (including DECFLOAT negative zero).</summary>
     public bool IsNegative { get; }
 
+    /// <summary>Creates the finite value <paramref name="unscaled"/> × 10^-<paramref name="scale"/>.</summary>
+    /// <param name="unscaled">The digits without the decimal point; may be negative.</param>
+    /// <param name="scale">Digits after the decimal point; negative to multiply by a power of ten.</param>
+    /// <param name="negative">True to make the value negative, or to make zero a negative zero (DECFLOAT keeps the sign).</param>
     public Db2Decimal(BigInteger unscaled, int scale, bool negative = false)
     {
         Unscaled = negative && unscaled.Sign > 0 ? -unscaled : unscaled;
@@ -40,12 +44,18 @@ public readonly struct Db2Decimal : IEquatable<Db2Decimal>, IFormattable
         Scale = 0;
     }
 
+    /// <summary>DECFLOAT not-a-number.</summary>
     public static Db2Decimal NaN => new(Kind.NaN, false);
+    /// <summary>DECFLOAT positive infinity.</summary>
     public static Db2Decimal PositiveInfinity => new(Kind.PositiveInfinity, false);
+    /// <summary>DECFLOAT negative infinity.</summary>
     public static Db2Decimal NegativeInfinity => new(Kind.NegativeInfinity, true);
 
+    /// <summary>True for <see cref="NaN"/>.</summary>
     public bool IsNaN => _kind == Kind.NaN;
+    /// <summary>True for either infinity.</summary>
     public bool IsInfinity => _kind is Kind.PositiveInfinity or Kind.NegativeInfinity;
+    /// <summary>True for an ordinary number: not NaN or an infinity.</summary>
     public bool IsFinite => _kind == Kind.Finite;
 
     /// <summary>
@@ -107,6 +117,9 @@ public readonly struct Db2Decimal : IEquatable<Db2Decimal>, IFormattable
     /// <summary>The exact value in plain notation with invariant formatting, e.g. "-123.450" or "NaN".</summary>
     public override string ToString() => ToString(null, CultureInfo.InvariantCulture);
 
+    /// <summary>The exact value in plain notation, using the decimal separator, negative sign and NaN and infinity symbols of <paramref name="formatProvider"/>.</summary>
+    /// <param name="format">Ignored: the value is always written in full, never rounded.</param>
+    /// <param name="formatProvider">The culture whose symbols to use; null for the current culture.</param>
     public string ToString(string? format, IFormatProvider? formatProvider)
     {
         var nf = NumberFormatInfo.GetInstance(formatProvider);
@@ -128,8 +141,12 @@ public readonly struct Db2Decimal : IEquatable<Db2Decimal>, IFormattable
         return (IsNegative ? nf.NegativeSign : "") + digits;
     }
 
+    /// <summary>Converts to <see cref="decimal"/>, as <see cref="ToDecimal"/> does (rounding digits it cannot hold).</summary>
+    /// <exception cref="OverflowException">The value is NaN, infinite, or its integer part is out of <see cref="decimal"/>'s range.</exception>
     public static explicit operator decimal(Db2Decimal value) => value.ToDecimal();
+    /// <summary>Converts to the nearest <see cref="double"/>, as <see cref="ToDouble"/> does; precision beyond about 15 digits is lost.</summary>
     public static explicit operator double(Db2Decimal value) => value.ToDouble();
+    /// <summary>Converts a <see cref="decimal"/> exactly, keeping its scale.</summary>
     public static implicit operator Db2Decimal(decimal value)
     {
         int[] bits = decimal.GetBits(value);
@@ -146,8 +163,10 @@ public readonly struct Db2Decimal : IEquatable<Db2Decimal>, IFormattable
         return a == b;
     }
 
+    /// <summary>True if <paramref name="obj"/> is a <see cref="Db2Decimal"/> equal to this one, by <see cref="Equals(Db2Decimal)"/>.</summary>
     public override bool Equals(object? obj) => obj is Db2Decimal other && Equals(other);
 
+    /// <summary>A hash consistent with <see cref="Equals(Db2Decimal)"/>: 1.50 and 1.5 hash alike.</summary>
     public override int GetHashCode()
     {
         if (!IsFinite) return _kind.GetHashCode();
@@ -158,7 +177,9 @@ public readonly struct Db2Decimal : IEquatable<Db2Decimal>, IFormattable
         return u.IsZero ? 0 : HashCode.Combine(u, s);
     }
 
+    /// <summary>Numeric equality, as <see cref="Equals(Db2Decimal)"/>.</summary>
     public static bool operator ==(Db2Decimal left, Db2Decimal right) => left.Equals(right);
+    /// <summary>Numeric inequality, the negation of <see cref="Equals(Db2Decimal)"/>.</summary>
     public static bool operator !=(Db2Decimal left, Db2Decimal right) => !left.Equals(right);
 
     private static (BigInteger, BigInteger) Align(Db2Decimal x, Db2Decimal y)

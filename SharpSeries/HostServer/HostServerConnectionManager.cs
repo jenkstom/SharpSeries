@@ -25,7 +25,7 @@ namespace SharpSeries.HostServer;
 /// level (SET TRANSACTION) and stops the automatic commits until
 /// <see cref="CommitTransactionAsync"/> or <see cref="RollbackTransactionAsync"/>.
 /// </remarks>
-public class HostServerConnectionManager : HostServerSessionBase
+internal class HostServerConnectionManager : HostServerSessionBase
 {
     /// <summary>Host-server identifier for the SQL database server ("as-database").</summary>
     public const ushort DatabaseServerId = 0xE004;
@@ -732,6 +732,27 @@ public class HostServerConnectionManager : HostServerSessionBase
         int resultSets = isCall && !reply.IsError ? Math.Max(sqlca?.ResultSetCount ?? 0, 0) : 0;
         bool keep = keepResults && resultSets > 0;
 
+        // Output values. A LOB output declared larger than the LOB threshold comes back as
+        // a locator, which is read now, while the statement is open and before any commit.
+        QueryResult? outputs = null;
+        if (!reply.IsError && bound != null && bound.Formats.Count > 0 && reply.Has(0x380E))
+        {
+            outputs = new QueryResult();
+            outputs.Columns.AddRange(bound.Formats);
+            QueryExecutor.ParseFormatAndResults(reply.Bytes, outputs);
+            try
+            {
+                await ReadOutputLocatorsAsync(outputs, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is Db2Exception && !IsBroken)
+            {
+                if (temporary) await DeleteRpbAsync(id, cancellationToken).ConfigureAwait(false);
+                else if (resultSets > 0) await CloseCursorAsync(statement.CursorName, id, CursorReuse.Yes, cancellationToken).ConfigureAwait(false);
+                if (autoCommit) await RollbackAsync(cancellationToken).ConfigureAwait(false);
+                throw;
+            }
+        }
+
         // The statement is finished with: free its RPB (and prepared statement) on the
         // server, unless a reader is to read the procedure's result sets through it.
         if (temporary && !keep)
@@ -755,15 +776,60 @@ public class HostServerConnectionManager : HostServerSessionBase
         if (autoCommit && !keep)
             await CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        QueryResult? outputs = null;
-        if (bound != null && bound.Formats.Count > 0 && reply.Has(0x380E))
-        {
-            outputs = new QueryResult();
-            outputs.Columns.AddRange(bound.Formats);
-            QueryExecutor.ParseFormatAndResults(reply.Bytes, outputs);
-        }
         var outcome = new StatementOutcome(sqlca?.RowCount ?? QueryExecutor.ParseUpdateCount(reply.Bytes), outputs, sqlca?.ReturnStatus ?? 0, resultSets);
         return (outcome, statement);
+    }
+
+    /// <summary>
+    /// Replaces each LOB locator among a call's output values with the value behind it, in
+    /// the LOB's inline form (4-byte length, then the data), so the values can be decoded
+    /// after the statement is gone.
+    /// </summary>
+    private async Task ReadOutputLocatorsAsync(QueryResult outputs, CancellationToken cancellationToken)
+    {
+        if (outputs.Rows.Count == 0 || !outputs.Columns.Any(c => IsLocator(c.Type))) return;
+        Db2Logger.Debug($"[{nameof(HostServerConnectionManager)}] Reading {outputs.Columns.Count(c => IsLocator(c.Type))} LOB output value(s) through locators.");
+        byte[] row = outputs.Rows[0];
+        int[]? indicators = outputs.NullIndicators.Count > 0 ? outputs.NullIndicators[0] : null;
+        using var rebuilt = new MemoryStream();
+        int offset = 0;
+        for (int i = 0; i < outputs.Columns.Count; i++)
+        {
+            var col = outputs.Columns[i];
+            bool present = offset + col.Length <= row.Length;
+            bool isNull = indicators != null && i < indicators.Length && indicators[i] < 0;
+            if (!IsLocator(col.Type) || !present || isNull)
+            {
+                if (present) rebuilt.Write(row, offset, col.Length);
+                offset += col.Length;
+                continue;
+            }
+
+            int locator = BinaryPrimitives.ReadInt32BigEndian(row.AsSpan(offset, 4));
+            bool graphic = (col.Type & ~1) == 968;
+            // Column indexes in the Retrieve LOB Data request count from 1: the parameter's position.
+            byte[] data = await RetrieveLobAsync(locator, i + 1, graphic, cancellationToken).ConfigureAwait(false);
+            byte[] length = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(length, graphic ? data.Length / 2 : data.Length);
+            rebuilt.Write(length, 0, 4);
+            rebuilt.Write(data, 0, data.Length);
+            outputs.Columns[i] = new ColumnDef
+            {
+                Name = col.Name,
+                Type = (col.Type & ~1) switch { 960 => 404, 964 => 408, 968 => 412, _ => 988 } | (col.Type & 1),
+                Length = 4 + data.Length,
+                Ccsid = col.Ccsid,
+                Scale = col.Scale,
+                Precision = col.Precision,
+                LobMaxSize = col.LobMaxSize,
+                ParameterType = col.ParameterType,
+            };
+            offset += col.Length;
+        }
+        outputs.Rows[0] = rebuilt.ToArray();
+        outputs.RowSize = outputs.Rows[0].Length;
+
+        static bool IsLocator(int type) => (type & ~1) is 960 or 964 or 968 or 2452;
     }
 
     /// <summary>Most rows sent in one blocked execute, as JTOpen's maximum blocked input rows.</summary>
@@ -1049,7 +1115,7 @@ public class HostServerConnectionManager : HostServerSessionBase
         => Math.Clamp(TargetBlockBytes / Math.Max(rowSize, 1), 1, MaxBlockingFactor);
 
     /// <summary>How a cursor reply relates to the end of the result set.</summary>
-    public enum BlockEnd
+    internal enum BlockEnd
     {
         /// <summary>More rows may follow.</summary>
         More,
@@ -1168,7 +1234,7 @@ public class HostServerConnectionManager : HostServerSessionBase
     }
 
     /// <summary>What becomes of a statement once its cursor closes (reuse indicator, 0x3810).</summary>
-    public enum CursorReuse : byte
+    internal enum CursorReuse : byte
     {
         /// <summary>The statement is finished with: its RPB is about to be deleted.</summary>
         No = 0xF0,

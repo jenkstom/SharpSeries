@@ -365,6 +365,44 @@ public class RecordFileTests
     }
 
     [Fact]
+    public void ClientSeed_FirstByteIsZero()
+    {
+        // V7R5's DDM server answers ACCSEC with SECCHKCD 0x0B when the client seed's first
+        // byte is 0xE7 or more; JTOpen's time-based seed always starts with zero.
+        for (int i = 0; i < 1000; i++)
+            Assert.Equal(0, DdmSession.NewClientSeed()[0]);
+        Assert.Equal(8, DdmSession.NewClientSeed().Length);
+    }
+
+    [Fact]
+    public async Task SignOn_SucceedsWithAServerThatRejectsHighSeeds()
+    {
+        // A server that behaves like V7R5: any seed starting at 0xE7 is refused. Sign on
+        // repeatedly so a random first byte would have failed.
+        for (int i = 0; i < 40; i++)
+        {
+            using var server = new ScriptedServer(req => Command(req) == DdmProtocol.ACCSEC && req[20] >= 0xE7
+                ? new[] { Dss(2, false, Corr(req), (DdmProtocol.ACCSECRD, Concat(Param(DdmProtocol.SECMEC, 0, 6), Param(DdmProtocol.SECCHKCD, 0x0B)))) }
+                : FakeDdm(req), ddm: true);
+            await using var file = NewFile(server);
+            await file.OpenAsync(TestFormat());
+            Assert.True(file.IsOpen);
+        }
+    }
+
+    [Fact]
+    public async Task SignOn_SecurityCheckCodeInAccsecReplyIsReported()
+    {
+        using var server = new ScriptedServer(req => Command(req) == DdmProtocol.ACCSEC
+            ? new[] { Dss(2, false, Corr(req), (DdmProtocol.ACCSECRD, Concat(Param(DdmProtocol.SECMEC, 0, 6), Param(DdmProtocol.SECCHKCD, 0x0B)))) }
+            : FakeDdm(req), ddm: true);
+        await using var file = NewFile(server);
+        var ex = await Assert.ThrowsAsync<RecordAccessException>(() => file.OpenAsync(TestFormat()));
+        Assert.Equal(0x0B, ex.SecurityCheckCode);
+        Assert.Contains("security token is not valid", ex.Message);
+    }
+
+    [Fact]
     public async Task Open_FileNotFoundThrowsTheHostMessage()
     {
         using var server = new ScriptedServer(req => Command(req) == DdmProtocol.S38OPEN

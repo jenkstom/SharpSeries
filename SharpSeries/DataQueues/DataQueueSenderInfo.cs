@@ -47,6 +47,7 @@ public sealed class DataQueueSenderInfo
             CcsidConverter.GetString(37, bytes.AsSpan(26, 10)).TrimEnd());
     }
 
+    /// <summary>The sending job as NUMBER/USER/NAME, with its current user profile.</summary>
     public override string ToString()
         => $"{JobNumber}/{UserName}/{JobName} (current profile: {CurrentUserProfile})";
 }

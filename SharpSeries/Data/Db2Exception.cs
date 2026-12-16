@@ -17,6 +17,15 @@ public sealed class Db2Exception : DbException
 {
     private readonly string? _sqlState;
 
+    /// <summary>Creates an exception. The provider raises these itself; construct one only to test code that handles them.</summary>
+    /// <param name="message">The message, normally the server's first-level text with its codes.</param>
+    /// <param name="sqlCode">The SQLCODE, negative for an error.</param>
+    /// <param name="sqlState">The five-character SQLSTATE, or null.</param>
+    /// <param name="messageId">The IBM i message ID, such as SQL0204.</param>
+    /// <param name="secondLevelText">The server's longer explanation and recovery advice.</param>
+    /// <param name="errorClass">The host server's error class.</param>
+    /// <param name="returnCode">The host server's return code.</param>
+    /// <param name="innerException">The exception that caused this one, if any.</param>
     public Db2Exception(string message, int sqlCode = 0, string? sqlState = null, string? messageId = null,
         string? secondLevelText = null, int errorClass = 0, int returnCode = 0, Exception? innerException = null)
         : base(message, innerException)

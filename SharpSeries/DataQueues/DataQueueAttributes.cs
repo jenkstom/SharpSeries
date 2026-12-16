@@ -39,6 +39,7 @@ public sealed class DataQueueAttributes
         QueueType = queueType;
     }
 
+    /// <summary>A one-line description such as "Fifo, max entry 1000 bytes, key length 0".</summary>
     public override string ToString()
         => $"{QueueType}, max entry {MaxEntryLength} bytes, key length {KeyLength}";
 }

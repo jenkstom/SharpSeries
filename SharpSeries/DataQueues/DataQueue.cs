@@ -66,6 +66,7 @@ public class DataQueue
     /// Number of seconds to wait when the queue is empty: 0 = do not wait,
     /// N = wait up to N seconds, -1 = wait indefinitely.
     /// </param>
+    /// <param name="cancellationToken">Cancels the wait and the request.</param>
     /// <returns>The entry, or null when no entry arrived within the wait period.</returns>
     public async Task<DataQueueEntry?> ReadAsync(int waitSeconds = 0, CancellationToken cancellationToken = default)
     {
@@ -81,6 +82,7 @@ public class DataQueue
     /// Number of seconds to wait when the queue is empty: 0 = do not wait,
     /// N = wait up to N seconds, -1 = wait indefinitely.
     /// </param>
+    /// <param name="cancellationToken">Cancels the wait and the request.</param>
     /// <returns>The entry, or null when no entry arrived within the wait period.</returns>
     public async Task<DataQueueEntry?> PeekAsync(int waitSeconds = 0, CancellationToken cancellationToken = default)
     {

@@ -211,7 +211,18 @@ Db2Logger.LogAction = (level, message) => Console.WriteLine($"[{level}] {message
 ## Requirements
 
 - **.NET 10 or .NET 8**, or anything that runs **.NET Standard 2.0** (.NET Framework 4.6.2+, Mono, Unity). The .NET Standard build lacks `Db2Batch`, `DateOnly`/`TimeOnly` and TCP keep-alive timing: see the User Guide.
-- **IBM i** system with host servers accessible (port 449 for the server mapper; typically port 8471 for the database host server and 8472 for the data queue host server)
+- **IBM i** system with its host servers reachable. Each host server connection asks the server mapper (449) for its port unless `Port` is set, then connects to that server:
+
+  | Feature | Server | Port (TLS) |
+  | --- | --- | --- |
+  | SQL (`Db2Connection`) | as-database | 8471 (9471) |
+  | Data queues | as-dtaq | 8472 (9472) |
+  | IFS | as-file | 8473 (9473) |
+  | Spooled files | as-netprt | 8474 (9474) |
+  | Commands, program calls, system APIs | as-rmtcmd | 8475 (9475) |
+  | Record-level access | DDM | 446 (448) |
+
+  A firewall or proxy that accepts a port without forwarding it shows up as an `IOException` saying the server closed the connection before its first reply.
 
 ## Documentation
 

@@ -22,8 +22,10 @@ public static class ConnectionPool
     /// <param name="user">The user profile.</param>
     /// <param name="password">The password.</param>
     /// <param name="cancellationToken">A token to abort connection attempts if taking too long.</param>
+    /// <param name="options">Pool sizing and lifetime settings; null for the defaults.</param>
+    /// <param name="connectOptions">TLS, timeout and other settings for a new connection; null for the defaults.</param>
     /// <returns>A connected and authenticated <see cref="HostServerConnectionManager"/> ready for SQL requests.</returns>
-    public static async Task<HostServerConnectionManager> GetConnectionAsync(
+    internal static async Task<HostServerConnectionManager> GetConnectionAsync(
         string connectionString, string host, int port, string user, string password, CancellationToken cancellationToken,
         PoolOptions? options = null, ConnectOptions? connectOptions = null)
     {
@@ -39,7 +41,7 @@ public static class ConnectionPool
     /// <summary>
     /// Signs on a new, unpooled session. If sign-on fails the socket is closed.
     /// </summary>
-    public static async Task<HostServerConnectionManager> CreateAsync(string host, int port, string user, string password, CancellationToken cancellationToken,
+    internal static async Task<HostServerConnectionManager> CreateAsync(string host, int port, string user, string password, CancellationToken cancellationToken,
         ConnectOptions? connectOptions = null)
     {
         var options = connectOptions ?? ConnectOptions.Default;
@@ -60,13 +62,13 @@ public static class ConnectionPool
     /// Relinquishes a physical connection back to the thread-safe connection pool queue for later reuse.
     /// This happens automatically when an ADO.NET Db2Connection is Closed or Disposed.
     /// </summary>
-    public static void ReturnConnection(string connectionString, HostServerConnectionManager connection)
+    internal static void ReturnConnection(string connectionString, HostServerConnectionManager connection)
         => HostServerConnectionPool<HostServerConnectionManager>.ReturnConnection(connectionString, connection);
 
     /// <summary>
     /// Disconnects a session that must not be reused and frees its place in the pool.
     /// </summary>
-    public static void DiscardConnection(string connectionString, HostServerConnectionManager connection)
+    internal static void DiscardConnection(string connectionString, HostServerConnectionManager connection)
         => HostServerConnectionPool<HostServerConnectionManager>.DiscardConnection(connectionString, connection);
 
     /// <summary>

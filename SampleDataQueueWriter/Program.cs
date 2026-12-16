@@ -49,27 +49,35 @@ namespace SampleDataQueueWriter
                     await connection.OpenAsync();
                     Console.WriteLine("Successfully connected.\n");
 
-                    // 2. Write entries to a FIFO data queue
-                    //    Prerequisite, run once on the IBM i:
-                    //    CRTDTAQ DTAQ(QGPL/SHARPDQ) MAXLEN(64000)
+                    // 2. Create the queues if they are not there yet (as CRTDTAQ would)
                     var queue = new DataQueue(connection, queueName, library);
+                    if (!await queue.ExistsAsync())
+                    {
+                        await queue.CreateAsync(64000, new DataQueueCreateOptions { SaveSenderInformation = true, Description = "SharpSeries sample" });
+                        Console.WriteLine($"Created {library}/{queueName}");
+                    }
+                    var keyedQueue = new KeyedDataQueue(connection, keyedQueueName, library);
+                    if (!await keyedQueue.ExistsAsync())
+                    {
+                        await keyedQueue.CreateAsync(keyLength: 8, maxEntryLength: 64000, new DataQueueCreateOptions { Description = "SharpSeries sample" });
+                        Console.WriteLine($"Created {library}/{keyedQueueName}");
+                    }
+
+                    // 3. Write entries to the FIFO data queue
                     for (int i = 1; i <= 5; i++)
                     {
                         await queue.WriteAsync($"Entry number {i} at {DateTime.Now:HH:mm:ss}");
                         Console.WriteLine($"Wrote entry {i} to {library}/{queueName}");
                     }
 
-                    // 3. Write entries under keys to a keyed data queue
-                    //    Prerequisite, run once on the IBM i:
-                    //    CRTDTAQ DTAQ(QGPL/SHARPKDQ) TYPE(*KEYED) MAXLEN(64000) KEYLEN(8)
-                    var keyedQueue = new KeyedDataQueue(connection, keyedQueueName, library);
+                    // 4. Write entries under keys to the keyed data queue
                     foreach (string customer in new[] { "CUST0042", "CUST0017", "CUST0099" })
                     {
                         await keyedQueue.WriteAsync(key: customer, data: $"Order payload for {customer}");
                         Console.WriteLine($"Wrote keyed entry '{customer}' to {library}/{keyedQueueName}");
                     }
 
-                    // 4. Show the queue attributes we just wrote to
+                    // 5. Show the queue attributes we just wrote to
                     DataQueueAttributes attrs = await queue.GetAttributesAsync();
                     Console.WriteLine($"\n{library}/{queueName} attributes: {attrs}");
                     DataQueueAttributes keyedAttrs = await keyedQueue.GetAttributesAsync();
@@ -81,9 +89,7 @@ namespace SampleDataQueueWriter
             {
                 Console.WriteLine($"\nData queue error (return code 0x{ex.ReturnCode:X4}, message ID {ex.MessageId ?? "n/a"}):");
                 Console.WriteLine(ex.Message);
-                Console.WriteLine("\nHint: the queues must exist first, e.g.:");
-                Console.WriteLine($"  CRTDTAQ DTAQ({library}/{queueName}) MAXLEN(64000)");
-                Console.WriteLine($"  CRTDTAQ DTAQ({library}/{keyedQueueName}) TYPE(*KEYED) MAXLEN(64000) KEYLEN(8)");
+                Console.WriteLine($"\nHint: the user needs authority to create objects in {library}, or set DTAQ_LIBRARY to a library it may use.");
             }
             catch (Exception ex)
             {

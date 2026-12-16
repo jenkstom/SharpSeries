@@ -22,7 +22,7 @@ namespace SharpSeries.HostServer;
 /// Subclasses identify the service they talk to via <see cref="ServerId"/> and
 /// <see cref="ServiceName"/>, and add their own request/reply protocol on top.
 /// </summary>
-public abstract class HostServerSessionBase
+internal abstract class HostServerSessionBase
 {
     // Well-known port of the IBM i Server Mapper daemon (QZSOMAPD).
     private const int ServerMapperPort = 449;
@@ -152,10 +152,25 @@ public abstract class HostServerSessionBase
         // Both the client and server generate 8-byte random seeds.
         // These seeds are combined with the user and password to prevent replay attacks.
         Db2Logger.Debug($"[{GetType().Name}] Performing Step 1: Exchange Random Seeds (0x7001)");
+        // A connection closed before this first reply is nearly always a firewall or proxy
+        // that accepts the port but does not forward it, or a host server that is not started.
         System.Security.Cryptography.RandomNumberGenerator.Fill(_clientSeed);
-        await SendRandomSeedsRequestAsync(_clientSeed, cancellationToken).ConfigureAwait(false);
-        var reply7001 = await ReceiveReplyWithBodyAsync(SeedExchangeReplyId, cancellationToken).ConfigureAwait(false)
-            ?? throw new IOException("Host Server closed the connection during the seed exchange.");
+        byte[]? reply7001;
+        IOException? closed = null;
+        try
+        {
+            await SendRandomSeedsRequestAsync(_clientSeed, cancellationToken).ConfigureAwait(false);
+            reply7001 = await ReceiveReplyWithBodyAsync(SeedExchangeReplyId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException ex)
+        {
+            reply7001 = null;
+            closed = ex;
+        }
+        if (reply7001 == null)
+            throw new IOException($"The {service} host server at {host}:{port} closed the connection before its first reply. " +
+                $"Check that port {port} reaches the IBM i (a firewall or proxy may accept it without forwarding it) " +
+                "and that the host servers are started (STRHOSTSVR SERVER(*ALL)).", closed);
 
         if (reply7001.Length < 32)
             throw new InvalidDataException($"Seed exchange reply is too short ({reply7001.Length} bytes).");

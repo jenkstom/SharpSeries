@@ -226,7 +226,7 @@ internal static class NetworkPrintExecutor
     }
 
     /// <summary>A parsed reply: its object type, return code, more-to-come flag and code points.</summary>
-    public sealed record Reply(ushort ReplyId, int ReturnCode, bool MoreReplies, Dictionary<ushort, byte[]> CodePoints)
+    internal sealed record Reply(ushort ReplyId, int ReturnCode, bool MoreReplies, Dictionary<ushort, byte[]> CodePoints)
     {
         public byte[]? Get(ushort id) => CodePoints.TryGetValue(id, out var d) ? d : null;
     }

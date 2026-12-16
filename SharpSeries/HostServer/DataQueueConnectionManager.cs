@@ -15,7 +15,7 @@ namespace SharpSeries.HostServer;
 /// on top of that this class performs the mandatory exchange-attributes handshake
 /// and issues write/read/peek/query-attributes requests via <see cref="DataQueueExecutor"/>.
 /// </summary>
-public class DataQueueConnectionManager : HostServerSessionBase
+internal class DataQueueConnectionManager : HostServerSessionBase
 {
     protected override ushort ServerId => DataQueueExecutor.DataQueueServerId;
     protected override string ServiceName => "as-dtaq";

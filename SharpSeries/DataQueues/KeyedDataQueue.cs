@@ -103,6 +103,8 @@ public class KeyedDataQueue : DataQueue
     /// Number of seconds to wait when no entry matches: 0 = do not wait,
     /// N = wait up to N seconds, -1 = wait indefinitely.
     /// </param>
+    /// <param name="cancellationToken">Cancels the wait and the request.</param>
+    /// <returns>The entry, or null when none matched within the wait period.</returns>
     public Task<KeyedDataQueueEntry?> ReadAsync(string key, KeySearchType searchType = KeySearchType.Equal, int waitSeconds = 0, CancellationToken cancellationToken = default)
         => ReadAsync(EncodeKey(key), searchType, waitSeconds, cancellationToken);
 

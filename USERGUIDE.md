@@ -213,6 +213,23 @@ Console.WriteLine($"{balance.Value} (status {status.Value})");
 
 Output values come back in the parameter's declared SQL type.
 
+Limits:
+
+- With `CommandType.StoredProcedure`, parameters are passed by position, in the order
+  they are in `Parameters`; their names are not sent. To pass arguments by name
+  (`P_ID => ?`) or skip one that has a default, write the `CALL` as `CommandType.Text`.
+- A command may have one `ReturnValue` parameter.
+- LOB output values (BLOB, CLOB, DBCLOB, XML) always come back whole. One declared
+  larger than the connection's `LOB Threshold` (15 MB by default) is sent as a locator,
+  and the provider reads it before the call returns, so it costs an extra round trip.
+- Input/output parameters cannot be LOBs; pass the value in as an input parameter and
+  return the result in an output parameter.
+- `ExecuteNonQuery` sets output parameters but discards any result sets; use
+  `ExecuteReader` to read them.
+- A read-only connection refuses `CALL`.
+- A procedure that changes the library list, schema or other job state is not noticed
+  by connection pooling (see [Connection Pooling](#connection-pooling)).
+
 Result sets a procedure returns (`DYNAMIC RESULT SETS`, cursors opened `WITH RETURN`) are
 read with `ExecuteReader`: the reader starts on the first one, and `NextResult()` moves to
 the next, returning `false` after the last. Output parameters are set as soon as
@@ -452,7 +469,8 @@ adapter.Update(table);
 `Db2CommandBuilder.DeriveParameters(command)` fills a stored procedure command's parameters
 (name, direction, type, size, precision and scale) from the catalog, QSYS2.SYSPARMS. An
 unqualified procedure name is looked up in the default schema, or with system naming in
-the library list.
+the library list (first library first). A name with no procedure throws
+`InvalidOperationException`. If the name is overloaded, one of the procedures is read.
 
 ### Schema Collections
 

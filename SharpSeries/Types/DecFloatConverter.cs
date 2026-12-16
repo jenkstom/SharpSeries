@@ -6,7 +6,7 @@ namespace SharpSeries.Types;
 /// Decodes DECFLOAT values: IEEE 754 decimal64 (DECFLOAT(16)) and decimal128
 /// (DECFLOAT(34)) in densely packed decimal (DPD) encoding, big-endian.
 /// </summary>
-public static class DecFloatConverter
+internal static class DecFloatConverter
 {
     /// <summary>
     /// Decodes an 8-byte decimal64 or 16-byte decimal128 into a <see cref="decimal"/>,

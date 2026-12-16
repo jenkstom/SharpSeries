@@ -50,7 +50,7 @@ public class Db2DataReader : DbDataReader
     /// Without it, the reader returns only the rows already in <paramref name="result"/>.
     /// </param>
     /// <param name="cursorName">The name of the cursor on the server. Defaults to <see cref="QueryResult.CursorName"/>.</param>
-    public Db2DataReader(QueryResult result, HostServerConnectionManager? manager = null, string? cursorName = null)
+    internal Db2DataReader(QueryResult result, HostServerConnectionManager? manager = null, string? cursorName = null)
         : this(result, manager, cursorName, runner: null)
     {
     }
@@ -445,7 +445,7 @@ public class Db2DataReader : DbDataReader
     /// <summary>
     /// Describes the result's columns in the standard schema table layout, so that
     /// <see cref="System.Data.DataTable.Load(System.Data.IDataReader)"/> and
-    /// <see cref="DbDataReader.GetColumnSchema"/> work. Base schema, table and column, and
+    /// <c>GetColumnSchema()</c> work. Base schema, table and column, and
     /// key and identity information, come from the server's extended column descriptors:
     /// they are filled for columns taken straight from a table, and empty for expressions.
     /// IsKey marks columns of a unique index (a primary key or unique constraint) on the
@@ -527,6 +527,9 @@ public class Db2DataReader : DbDataReader
     // Standard ADO.NET strongly-typed accessors.
     // These retrieve the value as an object using GetValue() and forcibly cast to expected types.
     
+    /// <summary>The column as a string. Numbers and dates are formatted with the invariant culture.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null, or holds binary data.</exception>
     public override string GetString(int ordinal)
     {
         if (ColumnDecoder.IsDecimal(Column(ordinal)) && !IsNullCell(ordinal))
@@ -541,6 +544,9 @@ public class Db2DataReader : DbDataReader
         };
     }
 
+    /// <summary>The column converted to <see cref="int"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override int GetInt32(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -548,6 +554,9 @@ public class Db2DataReader : DbDataReader
         return Convert.ToInt32(val);
     }
 
+    /// <summary>The column converted to <see cref="short"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override short GetInt16(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -555,6 +564,9 @@ public class Db2DataReader : DbDataReader
         return Convert.ToInt16(val);
     }
 
+    /// <summary>The column converted to <see cref="long"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override long GetInt64(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -562,6 +574,9 @@ public class Db2DataReader : DbDataReader
         return Convert.ToInt64(val);
     }
 
+    /// <summary>The column converted to <see cref="byte"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override byte GetByte(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -597,6 +612,9 @@ public class Db2DataReader : DbDataReader
         return new StringReader(text);
     }
 
+    /// <summary>The column converted to <see cref="char"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override char GetChar(int ordinal) => Convert.ToChar(GetValue(ordinal));
 
     /// <summary>
@@ -619,6 +637,9 @@ public class Db2DataReader : DbDataReader
         return count;
     }
 
+    /// <summary>The column converted to <see cref="decimal"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override decimal GetDecimal(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -626,6 +647,9 @@ public class Db2DataReader : DbDataReader
         return Convert.ToDecimal(val);
     }
 
+    /// <summary>The column converted to <see cref="double"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override double GetDouble(int ordinal)
     {
         if (ColumnDecoder.IsDecimal(Column(ordinal)) && !IsNullCell(ordinal))
@@ -635,6 +659,9 @@ public class Db2DataReader : DbDataReader
         return Convert.ToDouble(val);
     }
 
+    /// <summary>The column converted to <see cref="float"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override float GetFloat(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -642,6 +669,9 @@ public class Db2DataReader : DbDataReader
         return Convert.ToSingle(val);
     }
 
+    /// <summary>The column converted to <see cref="DateTime"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override DateTime GetDateTime(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -649,6 +679,9 @@ public class Db2DataReader : DbDataReader
         return Convert.ToDateTime(val);
     }
 
+    /// <summary>The column as a <see cref="Guid"/>.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column does not hold a <see cref="Guid"/>.</exception>
     public override Guid GetGuid(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -656,6 +689,9 @@ public class Db2DataReader : DbDataReader
         throw new InvalidCastException("Column is not a Guid");
     }
 
+    /// <summary>The column as a <see cref="bool"/>. A string column is true for "1", "Y" or "true" (case ignored) and false otherwise; a number is true when not zero.</summary>
+    /// <param name="ordinal">The zero-based column ordinal.</param>
+    /// <exception cref="InvalidCastException">The column is null or cannot be converted.</exception>
     public override bool GetBoolean(int ordinal)
     {
         var val = GetValue(ordinal);
@@ -666,6 +702,7 @@ public class Db2DataReader : DbDataReader
         return Convert.ToBoolean(val);
     }
 
+    /// <summary>Enumerates the remaining rows as <see cref="System.Data.Common.DbDataRecord"/>s; the reader stays open afterwards.</summary>
     public override System.Collections.IEnumerator GetEnumerator() => new DbEnumerator(this, closeReader: false);
 
     /// <summary>

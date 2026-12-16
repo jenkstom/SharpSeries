@@ -10,7 +10,7 @@ namespace SharpSeries.Types;
 /// (DATALINK, user-defined types) throw <see cref="NotSupportedException"/> naming a CAST
 /// that works; malformed data throws. Nothing is ever silently replaced or guessed.
 /// </summary>
-public static class ColumnDecoder
+internal static class ColumnDecoder
 {
     /// <summary>CCSID marking character columns that hold binary data (FOR BIT DATA).</summary>
     public const int BinaryCcsid = 65535;
@@ -143,7 +143,7 @@ public static class ColumnDecoder
         return cell.Slice(4, (int)length);
     }
 
-    /// <summary>The .NET type <see cref="Decode"/> returns for a column.</summary>
+    /// <summary>The .NET type <see cref="Decode(ColumnDef, ReadOnlySpan{byte})"/> returns for a column.</summary>
     public static Type FieldType(ColumnDef col) => (col.Type & ~1) switch
     {
         404 or 960 => typeof(byte[]),

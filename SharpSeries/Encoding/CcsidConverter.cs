@@ -3,7 +3,7 @@ using System.Text;
 
 namespace SharpSeries.Encoding;
 
-public static class CcsidConverter
+internal static class CcsidConverter
 {
     private static readonly ConcurrentDictionary<int, System.Text.Encoding> _encodings = new();
 

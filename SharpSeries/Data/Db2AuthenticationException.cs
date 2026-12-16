@@ -44,6 +44,10 @@ public enum Db2AuthenticationFailure
 /// </summary>
 public sealed class Db2AuthenticationException : DbException
 {
+    /// <summary>Creates an exception. The provider raises these itself; construct one only to test code that handles them.</summary>
+    /// <param name="reason">Why sign-on was refused.</param>
+    /// <param name="message">The message to report.</param>
+    /// <param name="returnCode">The sign-on server's return code.</param>
     public Db2AuthenticationException(Db2AuthenticationFailure reason, string message, int returnCode = 0)
         : base(message)
     {

@@ -20,7 +20,7 @@ namespace SharpSeries.HostServer;
 /// RC*DataStream classes: each request is the 20-byte host-server header, a small
 /// template and LL/CP blocks (command text 0x1101/0x1104, program parameters 0x1103).
 /// </summary>
-public static class RemoteCommandExecutor
+internal static class RemoteCommandExecutor
 {
     /// <summary>Host-server identifier of the remote command server. See JTOpen AS400Server.getServerId().</summary>
     public const ushort RemoteCommandServerId = 0xE008;
@@ -62,7 +62,7 @@ public static class RemoteCommandExecutor
     }
 
     /// <summary>The fields of an exchange attributes reply.</summary>
-    public readonly record struct ExchangeAttributesReply(int ReturnCode, int Ccsid, int DataStreamLevel);
+    internal readonly record struct ExchangeAttributesReply(int ReturnCode, int Ccsid, int DataStreamLevel);
 
     /// <summary>Parses an exchange attributes reply: RC at 20, server job CCSID at 22, data stream level at 34.</summary>
     public static ExchangeAttributesReply ParseExchangeAttributesReply(byte[] reply)

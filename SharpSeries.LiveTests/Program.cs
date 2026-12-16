@@ -420,6 +420,59 @@ Add("libraries", "sets the job's library list and default schema from Libraries"
         Equal(lib, UserLibs(c), "a missing library is skipped and the rest still replace the list");
 });
 
+Add("lobout", "LOB output parameters of a procedure, inline and above the LOB threshold", () =>
+{
+    using var c = Open();
+    TryExec(c, $"DROP PROCEDURE {lib}.SSLT_LOBOUT");
+    Exec(c, $"CREATE PROCEDURE {lib}.SSLT_LOBOUT (IN N INT, OUT C CLOB(1M), OUT B BLOB(1M), OUT D DBCLOB(100K) CCSID 1200, OUT E CLOB(1M)) LANGUAGE SQL " +
+        "BEGIN SET C = REPEAT(CAST('xé' AS CLOB(1M)), N); SET B = CAST(REPEAT(CAST('y' AS CLOB(1M)), N) AS BLOB(1M)); " +
+        "SET D = REPEAT(CAST('日本' AS DBCLOB(100K) CCSID 1200), N); SET E = NULL; END");
+    try
+    {
+        Db2Command Call(Db2Connection conn)
+        {
+            var call = new Db2Command($"{lib}.SSLT_LOBOUT", conn) { CommandType = CommandType.StoredProcedure };
+            call.Parameters.Add(new Db2Parameter { Value = 0 });
+            for (int i = 0; i < 4; i++) call.Parameters.Add(new Db2Parameter { Direction = ParameterDirection.Output });
+            return call;
+        }
+        void Expect(Db2Command call, int n, string how)
+        {
+            call.Parameters[0].Value = n;
+            call.ExecuteNonQuery();
+            Equal(string.Concat(Enumerable.Repeat("xé", n)), call.Parameters[1].Value as string, $"CLOB output ({how})");
+            Equal(n, (call.Parameters[2].Value as byte[])?.Length ?? -1, $"BLOB output ({how})");
+            Equal(string.Concat(Enumerable.Repeat("日本", n)), call.Parameters[3].Value as string, $"DBCLOB output ({how})");
+            Equal(DBNull.Value, call.Parameters[4].Value, $"NULL CLOB output ({how})");
+        }
+
+        // Within the LOB threshold (the default, 15 MB) the values come back inline.
+        using (var call = Call(c)) Expect(call, 30000, "inline");
+
+        // Declared larger than the threshold, the server sends locators, which are read
+        // before the call returns: on their own, prepared and run twice, in a transaction.
+        using (var low = Open("LOB Threshold=1000"))
+        {
+            using (var call = Call(low)) Expect(call, 30000, "locators");
+            using (var call = Call(low)) Expect(call, 10, "locators, short values");
+            using (var call = Call(low))
+            {
+                call.Prepare();
+                Expect(call, 5000, "prepared");
+                Expect(call, 7000, "prepared, again");
+            }
+            using (var tx = low.BeginTransaction())
+            using (var call = Call(low))
+            {
+                call.Transaction = tx;
+                Expect(call, 3000, "in a transaction");
+                tx.Commit();
+            }
+        }
+    }
+    finally { TryExec(c, $"DROP PROCEDURE {lib}.SSLT_LOBOUT"); }
+});
+
 Add("getschema", "GetSchema reads tables, columns, keys, indexes and procedures from the catalog", () =>
 {
     using var c = Open();
@@ -455,6 +508,25 @@ Add("getschema", "GetSchema reads tables, columns, keys, indexes and procedures 
         Equal("A,B,C", string.Join(",", call.Parameters.Cast<Db2Parameter>().Select(p => p.ParameterName)), "derived names");
         Equal(ParameterDirection.Output, call.Parameters[1].Direction, "derived direction");
         Equal(DbType.Decimal, call.Parameters[2].DbType, "derived type");
+
+        // An unqualified name: the default schema with SQL naming, the library list with system naming.
+        using (var sqlNaming = Open($"Libraries={lib}"))
+        using (var bare = new Db2Command("SSLT_SP", sqlNaming) { CommandType = CommandType.StoredProcedure })
+        {
+            Db2CommandBuilder.DeriveParameters(bare);
+            Equal(3, bare.Parameters.Count, "derived from the default schema (SQL naming)");
+        }
+        using (var systemNaming = Open($"Libraries={lib},*LIBL;Naming=System"))
+        using (var bare = new Db2Command("SSLT_SP", systemNaming) { CommandType = CommandType.StoredProcedure })
+        {
+            Db2CommandBuilder.DeriveParameters(bare);
+            Equal(3, bare.Parameters.Count, "derived through the library list (system naming)");
+        }
+        using (var missing = new Db2Command("SSLT_NOSUCHSP", c) { CommandType = CommandType.StoredProcedure })
+        {
+            try { Db2CommandBuilder.DeriveParameters(missing); Check(false, "an unknown procedure throws"); }
+            catch (InvalidOperationException) { }
+        }
     }
     finally
     {
@@ -805,39 +877,112 @@ Add("tls", "connects over TLS (needs a certificate assigned to the host servers)
     }
 });
 
-Add("dtaq", "writes and reads a data queue", () =>
+Add("dtaq", "creates FIFO, LIFO and keyed data queues on the data queue server and writes, peeks, reads, waits, clears and deletes", () =>
 {
-    using (var c = Open())
-    {
-        TryExec(c, $"CALL QSYS2.QCMDEXC('DLTDTAQ DTAQ({lib}/SSLTDQ)')");
-        Exec(c, $"CALL QSYS2.QCMDEXC('CRTDTAQ DTAQ({lib}/SSLTDQ) MAXLEN(100)')");
-    }
+    using var dq = new DataQueueConnection(Cs("Pooling=false"));
+    try { dq.OpenAsync().GetAwaiter().GetResult(); }
+    catch (System.Net.Sockets.SocketException ex) { throw new Skip($"the data queue server is not reachable: {ex.Message}"); }
+    int ccsid = dq.Ccsid;
+    var fifo = new DataQueue(dq, "SSLTDQ", lib);
+    var lifo = new DataQueue(dq, "SSLTDQL", lib);
+    var keyed = new KeyedDataQueue(dq, "SSLTDQK", lib);
+    void Drop(DataQueue q) { try { if (q.Exists()) q.Delete(); } catch (DataQueueException) { } }
+    Drop(fifo); Drop(lifo); Drop(keyed);
     try
     {
-        using var dq = new DataQueueConnection(Cs());
-        try { dq.OpenAsync().GetAwaiter().GetResult(); }
-        catch (IOException ex) { throw new Skip($"the data queue server dropped the connection: {ex.Message}"); }
-        var queue = new DataQueue(dq, "SSLTDQ", lib);
-        queue.WriteAsync("hello").GetAwaiter().GetResult();
-        var entry = queue.ReadAsync().GetAwaiter().GetResult();
-        Equal("hello", entry?.GetString(dq.Ccsid).TrimEnd(), "entry read back");
+        Check(!fifo.Exists(), "queue does not exist before create");
+        fifo.Create(64512, new DataQueueCreateOptions { SaveSenderInformation = true, Description = "SharpSeries live test" });
+        Check(fifo.Exists(), "queue exists after create");
+        var a = fifo.GetAttributes();
+        Equal(DataQueueType.Fifo, a.QueueType, "FIFO queue type");
+        Equal(64512, a.MaxEntryLength, "max entry length");
+        Check(a.SenderInformationIncluded, "sender information saved");
+        Equal("SharpSeries live test", a.Description.TrimEnd(), "description");
+        Console.WriteLine($"    {a}");
+
+        Check(fifo.Read() == null, "no-wait read of an empty queue is null");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Check(fifo.Read(2) == null, "timed read of an empty queue is null");
+        Check(sw.Elapsed.TotalSeconds >= 1.5 && sw.Elapsed.TotalSeconds < 15, $"timed read waited about 2 seconds ({sw.Elapsed.TotalSeconds:F1})");
+
+        fifo.Write("one"); fifo.Write("two"); fifo.Write("three");
+        Equal("one", fifo.Peek()?.GetString(ccsid).TrimEnd(), "peek sees the oldest");
+        var first = fifo.Read();
+        Equal("one", first?.GetString(ccsid).TrimEnd(), "peek did not remove the entry");
+        Check(first!.SenderInfo != null && first.SenderInfo.UserName.Trim().Length > 0, $"sender information returned ({first.SenderInfo})");
+        Console.WriteLine($"    sender {first.SenderInfo}");
+        Equal("two", fifo.Read()?.GetString(ccsid).TrimEnd(), "FIFO order");
+        fifo.Clear();
+        Check(fifo.Read() == null, "clear removed the rest");
+
+        var big = new byte[64512];
+        new Random(7).NextBytes(big);
+        fifo.Write(big);
+        var bigBack = fifo.Read();
+        Check(bigBack != null && big.AsSpan().SequenceEqual(bigBack.Data), "64512-byte entry read back");
+
+        // A read that waits is satisfied by a write from another connection.
+        var waiting = fifo.ReadAsync(30);
+        Thread.Sleep(1000);
+        using (var other = new DataQueueConnection(Cs("Pooling=false")))
+        {
+            other.Open();
+            new DataQueue(other, "SSLTDQ", lib).Write("late");
+        }
+        Check(waiting.Wait(TimeSpan.FromSeconds(30)), "waiting read completed");
+        Equal("late", waiting.Result?.GetString(ccsid).TrimEnd(), "waiting read got the late entry");
+
+        lifo.Create(100, new DataQueueCreateOptions { Lifo = true });
+        Equal(DataQueueType.Lifo, lifo.GetAttributes().QueueType, "LIFO queue type");
+        Check(lifo.Read()?.SenderInfo == null, "empty LIFO read");
+        lifo.Write("a"); lifo.Write("b");
+        Equal("b", lifo.Read()?.GetString(ccsid).TrimEnd(), "LIFO order");
+        try { lifo.Write(new byte[101]); throw new CheckFailed("an entry over the max length did not fail"); }
+        catch (DataQueueException ex) { Console.WriteLine($"    too long: {ex.MessageId} {ex.Message}"); }
+
+        keyed.Create(4, 50);
+        var ka = keyed.GetAttributes();
+        Equal(DataQueueType.Keyed, ka.QueueType, "keyed queue type");
+        Equal(4, ka.KeyLength, "key length");
+        keyed.Write("0003", "three"); keyed.Write("0001", "one"); keyed.Write("0002", "two"); keyed.Write("0002", "two-b");
+        Equal("two", keyed.Peek("0002")?.GetString(ccsid).TrimEnd(), "peek equal");
+        var eq = keyed.Read("0002");
+        Equal("two", eq?.GetString(ccsid).TrimEnd(), "read equal");
+        Equal("0002", eq?.GetKeyString(ccsid), "key returned");
+        var gt = keyed.Read("0002", KeySearchType.GreaterThan);
+        Equal("0003", gt?.GetKeyString(ccsid), "read greater than");
+        var le = keyed.Peek("0001", KeySearchType.LessThanOrEqual);
+        Equal("0001", le?.GetKeyString(ccsid), "peek less than or equal");
+        Check(keyed.Read("0009") == null, "no entry with a missing key");
+        Check(keyed.Read("0001", KeySearchType.LessThan) == null, "nothing less than the smallest key");
+        keyed.Clear("0002");
+        Check(keyed.Read("0002") == null, "clear by key removed that key");
+        Equal("one", keyed.Read("0001")?.GetString(ccsid).TrimEnd(), "other keys remain");
+
+        var missing = new DataQueue(dq, "SSLTNONE", lib);
+        Check(!missing.Exists(), "missing queue does not exist");
+        try { missing.Read(); throw new CheckFailed("reading a missing queue did not fail"); }
+        catch (DataQueueException ex) { Check(ex.MessageId == "CPF9801", $"missing queue reports CPF9801 (got {ex.MessageId}: {ex.Message})"); }
+
+        fifo.Delete();
+        Check(!fifo.Exists(), "queue deleted");
     }
     finally
     {
-        using var c = Open();
-        TryExec(c, $"CALL QSYS2.QCMDEXC('DLTDTAQ DTAQ({lib}/SSLTDQ)')");
+        if (!dq.IsOpen) dq.Open();
+        Drop(fifo); Drop(lifo); Drop(keyed);
     }
 });
 
-// Opens a remote command connection; skips the check if the server drops it at connect.
+// Opens a remote command connection; skips the check if the server cannot be reached.
 CommandConnection OpenCommands()
 {
     var cmd = new CommandConnection(Cs("Pooling=false"));
     try { cmd.Open(); }
-    catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+    catch (System.Net.Sockets.SocketException ex)
     {
         cmd.Dispose();
-        throw new Skip($"the remote command server dropped the connection: {ex.Message}");
+        throw new Skip($"the remote command server is not reachable: {ex.Message}");
     }
     return cmd;
 }
@@ -967,10 +1112,10 @@ Add("ifs", "writes, reads, lists, renames and deletes IFS files under /tmp", () 
     string dir = $"/tmp/sslt-{Guid.NewGuid():N}"[..20];
     var conn = new IfsConnection(Cs());
     try { conn.OpenAsync().GetAwaiter().GetResult(); }
-    catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+    catch (System.Net.Sockets.SocketException ex)
     {
         conn.Dispose();
-        throw new Skip($"the file server dropped the connection: {ex.Message}");
+        throw new Skip($"the file server is not reachable: {ex.Message}");
     }
     try
     {
@@ -1046,9 +1191,10 @@ Add("spool", "creates a spooled file, lists, reads, holds, releases and deletes 
     }
     using var sp = new SpooledFileConnection(Cs());
     try { sp.OpenAsync().GetAwaiter().GetResult(); }
-    catch (IOException ex)
+    catch (Exception ex)
     {
-        // Remove the spooled file made above through SQL, then skip.
+        // Remove the spooled file made above through SQL, then skip if the server is
+        // unreachable or fail if it is reachable but the connection failed.
         using (var c = Open())
         {
             using var cmd = c.CreateCommand();
@@ -1060,7 +1206,8 @@ Add("spool", "creates a spooled file, lists, reads, holds, releases and deletes 
             foreach (var (job, number) in found)
                 TryExec(c, $"CALL QSYS2.QCMDEXC('DLTSPLF FILE(QPRTLIBL) JOB({job}) SPLNBR({number})')");
         }
-        throw new Skip($"the network print server dropped the connection: {ex.Message}");
+        if (ex is System.Net.Sockets.SocketException) throw new Skip($"the network print server is not reachable: {ex.Message}");
+        throw;
     }
     var mine = sp.ListAsync(new SpooledFileFilter { User = "*CURRENT", UserData = tag }).GetAwaiter().GetResult();
     Equal(1, mine.Count, $"spooled files with user data {tag}");
@@ -1098,9 +1245,9 @@ Add("rla", "record-level access over DDM: write, read, keyed read, update and de
     {
         using var file = new RecordFile(Cs(), lib, "SSLT_RLA");
         try { file.OpenAsync(RecordFileAccess.ReadWrite).GetAwaiter().GetResult(); }
-        catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+        catch (System.Net.Sockets.SocketException ex)
         {
-            throw new Skip($"the DDM server (port 446) dropped or refused the connection: {ex.Message}");
+            throw new Skip($"the DDM server (port 446) is not reachable: {ex.Message}");
         }
         Console.WriteLine($"    format {file.Format!.Name}, {file.Format.RecordLength} bytes, key {string.Join(",", file.Format.KeyFields.Select(f => f.Name))}");
         foreach (var (id, name, amt) in new[] { (3, "three", 3.30m), (1, "one", 1.10m), (2, "two", 2.20m) })
