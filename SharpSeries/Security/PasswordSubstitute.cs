@@ -55,9 +55,10 @@ internal static class PasswordSubstitute
     }
 
     /// <summary>
-    /// The level 4 password token: PBKDF2 with HMAC-SHA-512 over the UTF-16 password,
-    /// 10022 iterations, 64 bytes, salted with the SHA-256 of the padded user ID and the
-    /// password's last four characters (blank-padded).
+    /// The level 4 password token: PBKDF2 with HMAC-SHA-512 over the UTF-8 password (the
+    /// bytes Java derives from the PBEKeySpec JTOpen builds), 10022 iterations, 64 bytes,
+    /// salted with the SHA-256 of the UTF-16 padded user ID and the password's last four
+    /// characters (blank-padded).
     /// </summary>
     internal static byte[] Level4Token(string user, string password)
     {
@@ -65,7 +66,7 @@ internal static class PasswordSubstitute
             throw new ArgumentException("A password cannot begin with '*'.");
         string tail = password.Length >= 4 ? password[^4..] : (password + "    ")[..4];
         byte[] salt = SHA256.HashData(System.Text.Encoding.BigEndianUnicode.GetBytes(PadUser(user) + tail));
-        return Rfc2898DeriveBytes.Pbkdf2(System.Text.Encoding.BigEndianUnicode.GetBytes(password), salt, 10022, HashAlgorithmName.SHA512, 64);
+        return Rfc2898DeriveBytes.Pbkdf2(System.Text.Encoding.UTF8.GetBytes(password), salt, 10022, HashAlgorithmName.SHA512, 64);
     }
 
     private static byte[] Concat(params byte[][] parts)
