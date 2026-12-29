@@ -12,19 +12,20 @@ public class SignOnTests
     private static readonly byte[] ServerSeed = { 11, 12, 13, 14, 15, 16, 17, 18 };
 
     // Vectors computed independently from JTOpen's algorithm (AS400ImplRemote
-    // generatePwdTokenForPasswordLevel4 / generateSha512Substitute) with Python hashlib.
+    // generatePwdTokenForPasswordLevel4 / generateSha512Substitute) with the JDK calls it
+    // makes: PBKDF2WithHmacSHA512 reads the PBEKeySpec password as UTF-8, not UTF-16.
     [Fact]
     public void Level4TokenAndSubstituteMatchJtopen()
     {
         Assert.Equal(
-            "4a80f09dae4962bff669a3c162e242f3efcffc64843965575659c6ee7a7310a99f576ad924a39a9c4d69fe4b17fe529b9191c72c2737f887a528029968a5bd37",
+            "52a77e51d6ec1f6420f2e62e0633faa4d7945bc742d322e9ad27b8f8739c7d327a9874980529dbb0d58512e01cbe3ad951b973e7b40a7e8f385be51f515e6421",
             Convert.ToHexStringLower(PasswordSubstitute.Level4Token("testuser", "Secr3t pass")));
         Assert.Equal(
-            "5edc92e0ec7f91f24991b78a5e32f0352e0d3e3eb612e31b7bc84c2250d530bdf8da721e58afef7f8c1b4063974e71f64d4765e2fbf45d48d8349369b6c9cae9",
+            "ecc63f9d1d5cd7f2b984a18035235cd65f85372d27f0a6515bdc6345a48f9467249a9e1d0f704d8d9f8f38f19b792320d4be3d5dc2bf5af1394426d61ac6b36d",
             Convert.ToHexStringLower(PasswordSubstitute.Sha512("TESTUSER", "Secr3t pass", ClientSeed, ServerSeed)));
         // A password shorter than four characters is blank-padded in the salt.
         Assert.Equal(
-            "f193c7d893de786a4dcfd0c18d1e960b39662c95cb8c0ca408745ab36112ee0c37cc215fa8e81899dcb6bc59a2db65d0f92695b12a365825e384429c3218f016",
+            "cc1d42062aed3bde2f8675c43af957d418889110ef26a3a4bd91f09da0d99cbbc026a70141f3ec19af4254f2adef03dd525bea73f0fb4d8f0594d66c372032c1",
             Convert.ToHexStringLower(PasswordSubstitute.Level4Token("AB", "xy")));
     }
 
